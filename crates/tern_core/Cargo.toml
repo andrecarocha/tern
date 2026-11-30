@@ -1,0 +1,12 @@
+[package]
+name = "tern_core"
+description = "Platform-independent document model for the Tern Markdown editor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+ropey.workspace = true
+pulldown-cmark.workspace = true
+unicode-segmentation.workspace = true

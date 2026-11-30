@@ -1,0 +1,24 @@
+[package]
+name = "tern"
+description = "A blazing-fast, native Markdown editor for macOS"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "tern"
+path = "src/main.rs"
+
+[dependencies]
+tern_core.workspace = true
+gpui.workspace = true
+anyhow.workspace = true
+env_logger.workspace = true
+
+[package.metadata.bundle]
+name = "Tern"
+identifier = "dev.tern.Tern"
+category = "public.app-category.productivity"
+short_description = "A blazing-fast, native Markdown editor"
+osx_minimum_system_version = "11.0"
