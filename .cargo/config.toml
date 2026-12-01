@@ -1,0 +1,11 @@
+# Pin the system toolchain so a `cc` earlier on PATH (e.g. a wrapper script)
+# can't hijack linking or build-script C compilation.
+[target.aarch64-apple-darwin]
+linker = "/usr/bin/cc"
+
+[target.x86_64-apple-darwin]
+linker = "/usr/bin/cc"
+
+[env]
+CC = "/usr/bin/cc"
+CXX = "/usr/bin/c++"

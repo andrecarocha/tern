@@ -3,7 +3,7 @@
 Tern is in early development. This roadmap is a guide, not a promise. Open an
 issue if you want to discuss priorities.
 
-## v0.1: Foundation (in progress)
+## v0.1: Foundation
 
 - [x] Rope-backed document model with grapheme-aware motion
 - [x] Undo/redo with typing coalescing
@@ -14,18 +14,19 @@ issue if you want to discuss priorities.
 - [x] Formatting shortcuts (bold, italic, code, strikethrough, link, headings)
 - [x] Atomic saves and an unsaved-changes prompt
 - [x] IME / emoji picker support
-- [ ] Verify and polish on real hardware (scrolling feel, caret placement)
-- [ ] Open files from Finder (bundle document types plus `on_open_urls`)
-- [ ] Prompt for unsaved documents on ⌘Q
-- [ ] App icon
+- [x] Verify and polish on real hardware (scrolling feel, caret placement)
+- [x] Open files from Finder (bundle document types plus `on_open_urls`)
+- [x] Prompt for unsaved documents on ⌘Q
+- [x] App icon
 
 ## v0.2: Writing experience
 
 - [ ] Find and replace (⌘F / ⌥⌘F)
-- [ ] Hide markup when the cursor is not on the line (Typora-style "live preview")
+- [x] Hide markup when the cursor is not on the line (Typora-style "live preview")
 - [ ] Inline image previews
 - [ ] Fenced code block syntax highlighting (tree-sitter)
-- [ ] Tables: aligned rendering and Tab navigation
+- [x] Tables: aligned rendering
+- [ ] Tables: Tab navigation
 - [ ] Smart paste: turn a URL pasted over a selection into a link
 - [ ] Auto-pair `**`, `` ` ``, `[]`, `()`
 - [ ] Focus mode and typewriter scrolling

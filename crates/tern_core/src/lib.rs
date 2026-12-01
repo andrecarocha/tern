@@ -8,7 +8,9 @@
 pub mod buffer;
 pub mod document;
 pub mod history;
+pub mod live;
 pub mod markdown;
+pub mod table;
 
 pub use buffer::Buffer;
 pub use document::{Document, Selection};

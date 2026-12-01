@@ -12,11 +12,14 @@ rust-version = "1.85"
 
 [workspace.dependencies]
 tern_core = { path = "crates/tern_core" }
-gpui = "0.2.2"
+# runtime_shaders: compile Metal shaders at launch so builds don't need full Xcode.
+gpui = { version = "0.2.2", features = ["runtime_shaders"] }
 ropey = "1.6"
 pulldown-cmark = { version = "0.13", default-features = false }
 unicode-segmentation = "1.12"
 anyhow = "1"
+futures = "0.3"
+url = "2"
 env_logger = { version = "0.11", default-features = false, features = ["auto-color", "humantime"] }
 
 [profile.release]
