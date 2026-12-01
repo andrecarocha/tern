@@ -1,0 +1,151 @@
+#!/usr/bin/env bash
+# Drive a real Tern window for verification. One instance per run dir.
+# Usage: tern-drive <command> [args]   (run `tern-drive help`)
+set -euo pipefail
+
+SKILL_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+REPO="$(cd "$SKILL_DIR/../../.." && pwd)"
+RUN="${TERN_VERIFY_RUN:-$REPO/target/verify-tern/current}"
+BIN="$REPO/target/release/tern"
+HELPERS="$REPO/target/verify-tern/bin"
+PIDFILE="$RUN/tern.pid"
+
+die() { echo "tern-drive: $*" >&2; exit 1; }
+pid() { [[ -f "$PIDFILE" ]] && cat "$PIDFILE" || die "no instance recorded in $RUN (run launch first)"; }
+alive() { kill -0 "$(pid)" 2>/dev/null; }
+
+helpers() {
+  mkdir -p "$HELPERS"
+  for h in winid click dclick scroll; do
+    if [[ ! -x "$HELPERS/$h" || "$SKILL_DIR/scripts/$h.swift" -nt "$HELPERS/$h" ]]; then
+      swiftc -O -o "$HELPERS/$h" "$SKILL_DIR/scripts/$h.swift" 2>/dev/null || die "swiftc failed for $h.swift"
+    fi
+  done
+}
+
+# Prints the frontmost document window: window_number x y width height
+# (points, global, top-left origin). winid lists front to back; sheets are
+# narrower than the 480 pt minimum window width, so they are skipped.
+window() {
+  local out
+  out="$("$HELPERS/winid" "$(pid)" | awk '$4 >= 480' | head -1)"
+  [[ -n "$out" ]] || die "pid $(pid) has no on-screen window"
+  echo "$out"
+}
+
+front() {
+  osascript -e "tell application \"System Events\" to set frontmost of (first process whose unix id is $(pid)) to true" >/dev/null
+  sleep 0.3
+}
+
+cmd="${1:-help}"; shift || true
+case "$cmd" in
+  build)
+    # shellcheck disable=SC1091
+    . "$HOME/.cargo/env"
+    cd "$REPO" && cargo build --release 2>&1 | grep -E "^error|Finished" || true
+    [[ -x "$BIN" ]] || die "build produced no $BIN"
+    helpers
+    ;;
+  launch)
+    file="${1:-$SKILL_DIR/scripts/fixture.md}"
+    [[ -x "$BIN" ]] || die "no binary; run: tern-drive build"
+    helpers
+    if [[ -f "$PIDFILE" ]] && alive; then die "instance $(pid) already running for $RUN; stop it first"; fi
+    mkdir -p "$RUN"
+    # Work on a copy so typing never modifies the source file.
+    cp "$file" "$RUN/doc.md"
+    "$BIN" "$RUN/doc.md" >"$RUN/tern.log" 2>&1 &
+    echo $! >"$PIDFILE"
+    for _ in $(seq 1 40); do
+      if "$HELPERS/winid" "$(pid)" | grep -q .; then front; echo "ready pid=$(pid) window=$(window)"; exit 0; fi
+      alive || die "tern exited during launch: $(cat "$RUN/tern.log")"
+      sleep 0.25
+    done
+    die "no window after 10s (pid $(pid))"
+    ;;
+  doctor)
+    [[ -f "$PIDFILE" ]] || die "no instance recorded"
+    alive || die "pid $(pid) is not running"
+    ps -o comm= -p "$(pid)" | grep -qE "release/(tern|Tern.app/Contents/MacOS/tern)$" || die "pid $(pid) is not target/release/tern or the Tern.app bundle"
+    [[ "$BIN" -nt "$REPO/crates/tern/src/editor.rs" ]] || echo "WARN: binary older than editor.rs; rebuild"
+    echo "window: $(window)"
+    [[ -s "$RUN/tern.log" ]] && { echo "log:"; cat "$RUN/tern.log"; }
+    echo "doc: $RUN/doc.md"
+    echo OK
+    ;;
+  key)
+    # tern-drive key / cmd        |  tern-drive key z cmd,shift  |  tern-drive key down
+    front
+    k="$1"; mods="${2:-}"
+    using=""
+    if [[ -n "$mods" ]]; then
+      using=" using {$(echo "$mods" | sed 's/cmd/command/; s/alt/option/; s/ctrl/control/; s/\([a-z]*\)/\1 down/g; s/,/, /g')}"
+    fi
+    case "$k" in
+      up) code=126;; down) code=125;; left) code=123;; right) code=124;;
+      enter|return) code=36;; tab) code=48;; escape) code=53;; backspace) code=51;;
+      *) code="";;
+    esac
+    if [[ -n "$code" ]]; then
+      osascript -e "tell application \"System Events\" to key code $code$using"
+    else
+      osascript -e "tell application \"System Events\" to keystroke \"$k\"$using"
+    fi
+    sleep 0.3
+    ;;
+  type)
+    front
+    osascript -e "tell application \"System Events\" to keystroke \"$1\""
+    sleep 0.3
+    ;;
+  click)
+    # Coordinates are points relative to the window's top-left corner.
+    front
+    read -r _ wx wy _ _ <<<"$(window)"
+    "$HELPERS/click" "$(echo "$wx + $1" | bc)" "$(echo "$wy + $2" | bc)"
+    sleep 0.3
+    ;;
+  dclick)
+    # Double click by default; a third argument of 3 triple-clicks.
+    front
+    read -r _ wx wy _ _ <<<"$(window)"
+    "$HELPERS/dclick" "$(echo "$wx + $1" | bc)" "$(echo "$wy + $2" | bc)" "${3:-2}"
+    sleep 0.3
+    ;;
+  scroll)
+    # tern-drive scroll <x> <y> <dy> [steps]: pixel scroll at a window point; negative dy goes down the document.
+    helpers
+    front
+    read -r _ wx wy _ _ <<<"$(window)"
+    "$HELPERS/scroll" "$(echo "$wx + $1" | bc)" "$(echo "$wy + $2" | bc)" "$3" "${4:-10}"
+    sleep 0.4
+    ;;
+  shot)
+    name="${1:?shot needs a name}"
+    read -r wid _ _ ww _ <<<"$(window)"
+    screencapture -x -o -l "$wid" "$RUN/$name.png"
+    # Retina captures are 2x; resample so PNG pixels equal click points.
+    sips --resampleWidth "$ww" "$RUN/$name.png" >/dev/null
+    echo "$RUN/$name.png"
+    ;;
+  text)
+    # The on-disk document after a save (⌘S): proves edits reached the file.
+    cat "$RUN/doc.md"
+    ;;
+  stop)
+    if [[ -f "$PIDFILE" ]]; then
+      p="$(pid)"
+      if kill -0 "$p" 2>/dev/null; then kill "$p"; fi
+      rm -f "$PIDFILE"
+      echo "stopped $p; evidence kept in $RUN"
+    else
+      echo "nothing to stop"
+    fi
+    ;;
+  help|*)
+    sed -n '2,3p' "$0"
+    echo "commands: build | launch [file.md] | doctor | key <k> [cmd,shift,alt,ctrl] | type <text> | click <x> <y> | dclick <x> <y> [count] | scroll <x> <y> <dy> [steps] | shot <name> | text | stop"
+    echo "run dir: $RUN (override with TERN_VERIFY_RUN)"
+    ;;
+esac

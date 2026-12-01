@@ -11,6 +11,7 @@ those goals.
 │ main.rs       app startup, menus, keybindings, opening windows           │
 │ workspace.rs  one window: titlebar, outline sidebar, status bar, saving  │
 │ editor.rs     Editor view + EditorElement (layout, paint, input, IME)    │
+│               and the Formatted live preview (hidden markup, tables)     │
 │ theme.rs      colors and typography, following system light/dark        │
 └──────────────────────────────────┬───────────────────────────────────────┘
                                    │ uses
@@ -18,7 +19,10 @@ those goals.
 │ buffer.rs     rope-backed text addressed by UTF-8 byte offsets           │
 │ document.rs   buffer + selection + history + path; all editing commands  │
 │ history.rs    undo/redo transactions with typing coalescing              │
-│ markdown.rs   highlight spans, outline, and word stats (pulldown-cmark)  │
+│ markdown.rs   highlight spans + block structure from one parse, outline, │
+│               word stats (pulldown-cmark)                                │
+│ table.rs      GFM tables as rows of styled cells                         │
+│ live.rs       Formatted-mode policy: per-line hidden markup, table rows  │
 └──────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -52,9 +56,13 @@ explicitly ends the current step.
 `EditorElement` is a custom GPUI `Element`. Each frame it runs two phases:
 
 1. **Prepaint (layout).**
-   - Re-highlight if the document version changed. `markdown::highlight` runs
-     pulldown-cmark over the text and flattens nested elements into
-     contiguous, non-overlapping styled spans.
+   - Re-highlight if the document version changed. `markdown::analyze` runs
+     pulldown-cmark over the text once, flattens nested elements into
+     contiguous, non-overlapping styled spans, and records the block
+     structure the Formatted view needs (top-level block ranges, rules,
+     collapsible fences, tables, decoded entities). In Formatted mode, `live::Live` turns that
+     into a plan per visible line only, so an edit costs one parse in either
+     mode.
    - Using the cached per-line heights, find the first visible line, then
      shape lines (with soft wrap) until the viewport is full. Each line's
      spans become GPUI `TextRun`s: font, weight, color, background,
@@ -63,12 +71,28 @@ explicitly ends the current step.
    - Store each line's measured height back in the cache. Off-screen lines
      keep their last known (or estimated) height, so scrolling never has to lay
      out the whole document.
+   - Table grids measure each column's natural width once per table content.
+     The cache key is `Table::content_hash`, a hash of the column count and
+     each cell's rendered text and styles computed during the parse, so a frame
+     never rereads the table's source, and a reference definition added or
+     removed elsewhere still re-measures the table. A wrap-width change keeps the
+     natural widths and only refits them to the text column.
 2. **Paint.** Draw block decorations (code-block bands, quote bars), then the
    selection rectangles, then the text, then the caret. Register the element
    as the window's input handler so IME composition works.
 
 GPUI keeps a frame-to-frame cache of shaped lines, so a line whose text and
 style haven't changed is not reshaped.
+
+In Formatted mode a click can change which block shows raw markup, which
+moves text. Two rules keep the pointer on the text the user aimed at. A mouse
+drag freezes the active block until mouse-up. A double or triple click reuses
+the buffer offset its first click resolved rather than hit-testing the
+reflowed layout again.
+
+`tests/live_bench.rs` (ignored, run in release) times `analyze` against a
+frozen copy of the initial commit's `highlight`, the lazy line plans, and the
+table cache key.
 
 ### Known performance limits (and the plan)
 
@@ -78,6 +102,36 @@ style haven't changed is not reshaped.
 | Highlight spans for the whole document are rebuilt as one `Vec` | Store spans per line / per block |
 | Finding the first visible line takes a linear sum over cached heights | Use a sum tree (as Zed does) for O(log n) lookups |
 | `Document::text()` copies the rope to run the parser | Parse block by block from rope chunks |
+
+## Windows and the app lifecycle
+
+- **Opening.** Every path, whether from the command line, ⌘O, or Finder, goes
+  through `open_paths`, which calls `open_window` for each one. `open_window`
+  activates an existing window for the same file (compared by canonical path)
+  instead of opening a duplicate. Finder sends files as
+  `application:openURLs:`. AppKit delivers the launch documents before
+  `applicationDidFinishLaunching:`, which is when GPUI runs the `run` closure,
+  so `main` queues URLs on a channel and drains it at startup. If no window is
+  open after the launch paths, an untitled one opens.
+- **Open failures.** A file that can't be read (not UTF-8, no permission) or
+  created shows one Critical alert naming the file and the OS error. An alert
+  needs a window, so `open_paths` opens an untitled window first when none
+  exists. A failed Finder document at launch therefore still leaves a window.
+- **Closing.** `Workspace::confirm_close` is the one save-changes prompt. It
+  resolves to a `CloseOutcome`: `NothingToLose` (clean or saved),
+  `Discard { version }` (Don't Save, at the document version it was asked
+  about), or `Cancel`. A second request while the sheet is up resolves to
+  `Cancel` instead of stacking a sheet. ⌘W and the close button close unless
+  the outcome is `Cancel`.
+- **Quitting.** ⌘Q runs `settle_unsaved`, which asks each dirty window in turn
+  and records each Don't Save with its version. It then rescans every window,
+  including ones opened meanwhile, and asks again about any dirty document
+  not discarded at its current version. This catches edits made in another
+  window while a sheet was up. The final clean scan and `cx.quit()` run in one
+  update, so no edit can land between them. Any Cancel aborts the whole quit.
+- **Known gap.** GPUI doesn't implement `applicationShouldTerminate:`, so a
+  quit that AppKit starts itself (Dock menu Quit, logging out) skips the
+  prompt.
 
 ## Threading
 

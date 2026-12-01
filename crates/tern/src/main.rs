@@ -4,17 +4,22 @@ mod editor;
 mod theme;
 mod workspace;
 
-use std::path::PathBuf;
+use std::cell::Cell;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
+use futures::StreamExt;
+use futures::channel::mpsc;
 use gpui::{
-    App, Application, Bounds, Focusable, KeyBinding, Menu, MenuItem, PathPromptOptions,
-    SystemMenuType, TitlebarOptions, WindowBounds, WindowOptions, actions, point, prelude::*, px,
-    size,
+    App, Application, AsyncApp, Bounds, Focusable, KeyBinding, Menu, MenuItem, PathPromptOptions,
+    PromptLevel, SystemMenuType, TitlebarOptions, WindowBounds, WindowHandle, WindowId,
+    WindowOptions, actions, point, prelude::*, px, size,
 };
 use tern_core::Document;
 
 use crate::editor::*;
-use crate::workspace::Workspace;
+use crate::workspace::{CloseOutcome, Workspace};
 
 actions!(
     tern,
@@ -25,49 +30,211 @@ actions!(
         Save,
         SaveAs,
         CloseWindow,
-        ToggleOutline
+        ToggleOutline,
+        ToggleView
     ]
 );
 
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
-    let paths: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+    let mut launch_paths: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
 
-    Application::new().run(move |cx: &mut App| {
+    // Finder delivers files as `application:openURLs:`, which has no `App`
+    // to work with, so the URLs are queued here and opened from `run`.
+    let (url_tx, mut url_rx) = mpsc::unbounded::<Vec<String>>();
+    let app = Application::new();
+    app.on_open_urls(move |urls| {
+        url_tx.unbounded_send(urls).ok();
+    })
+    .on_reopen(|cx| {
+        if workspaces(cx).next().is_none() {
+            open_untitled(cx);
+        }
+    });
+
+    app.run(move |cx: &mut App| {
         bind_keys(cx);
         set_menus(cx);
 
-        cx.on_action(|_: &Quit, cx| cx.quit());
-        cx.on_action(|_: &NewWindow, cx| open_window(None, cx));
+        let quitting = Rc::new(Cell::new(false));
+        cx.on_action(move |_: &Quit, cx| quit(quitting.clone(), cx));
+        cx.on_action(|_: &NewWindow, cx| open_untitled(cx));
         cx.on_action(|_: &Open, cx| prompt_and_open(cx));
 
-        if paths.is_empty() {
-            open_window(None, cx);
-        } else {
-            for path in paths {
-                open_window(Some(path), cx);
-            }
+        // AppKit sends the launch documents before applicationDidFinishLaunching,
+        // which is what invokes this closure, so they are already queued.
+        while let Ok(urls) = url_rx.try_recv() {
+            launch_paths.extend(file_paths_from_urls(&urls));
         }
+        open_paths(launch_paths, cx);
+        if workspaces(cx).next().is_none() {
+            open_untitled(cx);
+        }
+
+        cx.spawn(async move |cx| {
+            while let Some(urls) = url_rx.next().await {
+                cx.update(|cx| open_paths(file_paths_from_urls(&urls), cx))
+                    .ok();
+            }
+        })
+        .detach();
+
         cx.activate(true);
     });
 }
 
-fn open_window(path: Option<PathBuf>, cx: &mut App) {
-    let document = match &path {
-        Some(path) if path.exists() => match Document::open(path) {
-            Ok(doc) => doc,
-            Err(err) => {
-                eprintln!("tern: could not open {}: {err}", path.display());
-                return;
+/// Local paths for the `file://` URLs among `urls`, percent-decoded.
+fn file_paths_from_urls(urls: &[String]) -> Vec<PathBuf> {
+    urls.iter()
+        .filter_map(|url| url::Url::parse(url).ok())
+        .filter(|url| url.scheme() == "file")
+        .filter_map(|url| url.to_file_path().ok())
+        .collect()
+}
+
+fn workspaces(cx: &App) -> impl Iterator<Item = WindowHandle<Workspace>> {
+    cx.windows()
+        .into_iter()
+        .filter_map(|window| window.downcast::<Workspace>())
+}
+
+fn window_for_path(path: &Path, cx: &App) -> Option<WindowHandle<Workspace>> {
+    let target = path.canonicalize().ok()?;
+    workspaces(cx).find(|handle| {
+        handle
+            .read(cx)
+            .ok()
+            .and_then(|workspace| workspace.editor().read(cx).document().path())
+            .is_some_and(|open| open.canonicalize().ok().as_ref() == Some(&target))
+    })
+}
+
+fn quit(quitting: Rc<Cell<bool>>, cx: &mut App) {
+    if quitting.replace(true) {
+        return;
+    }
+    cx.spawn(async move |cx| {
+        if !settle_unsaved(cx, |cx| cx.quit()).await {
+            quitting.set(false);
+        }
+    })
+    .detach();
+}
+
+/// Ask about unsaved documents until every dirty window is either saved or
+/// discarded at its current version, then run `then`. The final check and
+/// `then` share one update, so an edit made while a prompt was up (in any
+/// window, including one opened meanwhile) is asked about instead of lost.
+/// Resolves to `false`, without running `then`, if the user cancelled.
+async fn settle_unsaved(cx: &mut AsyncApp, then: impl FnOnce(&mut App)) -> bool {
+    let mut discarded: HashMap<WindowId, u64> = HashMap::new();
+    let mut then = Some(then);
+    loop {
+        let unsettled = cx.update(|cx| {
+            let unsettled: Vec<_> = workspaces(cx)
+                .filter(|handle| {
+                    let unsaved = handle.read(cx).ok().and_then(|w| w.unsaved_version(cx));
+                    unsaved.is_some_and(|v| discarded.get(&handle.window_id()) != Some(&v))
+                })
+                .collect();
+            if unsettled.is_empty()
+                && let Some(then) = then.take()
+            {
+                then(cx);
             }
-        },
+            unsettled
+        });
+        let Ok(unsettled) = unsettled else {
+            return false;
+        };
+        if unsettled.is_empty() {
+            return true;
+        }
+        for handle in unsettled {
+            let Ok(confirm) = handle.update(cx, |workspace, window, cx| {
+                workspace.confirm_close(window, cx)
+            }) else {
+                continue;
+            };
+            match confirm.await {
+                CloseOutcome::Cancel => return false,
+                CloseOutcome::Discard { version } => {
+                    discarded.insert(handle.window_id(), version);
+                }
+                CloseOutcome::NothingToLose => {}
+            }
+        }
+    }
+}
+
+fn open_untitled(cx: &mut App) {
+    if let Err(err) = open_window(None, cx) {
+        eprintln!("tern: failed to open window: {err:#}");
+    }
+}
+
+/// Open each path, then show one alert for those that failed. The alert needs
+/// a window, so an untitled one opens if none exists.
+fn open_paths(paths: impl IntoIterator<Item = PathBuf>, cx: &mut App) {
+    let failures: Vec<(PathBuf, anyhow::Error)> = paths
+        .into_iter()
+        .filter_map(|path| {
+            let result = open_window(Some(path.clone()), cx);
+            result.err().map(|err| (path, err))
+        })
+        .collect();
+    let name = |path: &Path| {
+        path.file_name()
+            .unwrap_or(path.as_os_str())
+            .to_string_lossy()
+            .into_owned()
+    };
+    let (message, detail) = match failures.as_slice() {
+        [] => return,
+        [(path, err)] => (
+            format!("“{}” couldn’t be opened.", name(path)),
+            format!("{err:#}"),
+        ),
+        _ => (
+            format!("{} documents couldn’t be opened.", failures.len()),
+            failures
+                .iter()
+                .map(|(path, err)| format!("{}: {err:#}", name(path)))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        ),
+    };
+    if workspaces(cx).next().is_none() {
+        open_untitled(cx);
+    }
+    let host = cx
+        .active_window()
+        .and_then(|window| window.downcast::<Workspace>())
+        .or_else(|| workspaces(cx).last());
+    let Some(host) = host else {
+        eprintln!("tern: {message} {detail}");
+        return;
+    };
+    host.update(cx, |_, window, cx| {
+        let answer = window.prompt(PromptLevel::Critical, &message, Some(&detail), &["OK"], cx);
+        cx.spawn(async move |_, _| answer.await.ok()).detach();
+    })
+    .ok();
+}
+
+/// Open `path` (or an untitled document) in a window, or activate the window
+/// that already shows it.
+fn open_window(path: Option<PathBuf>, cx: &mut App) -> anyhow::Result<()> {
+    if let Some(handle) = path.as_deref().and_then(|path| window_for_path(path, cx)) {
+        handle.update(cx, |_, window, _| window.activate_window())?;
+        return Ok(());
+    }
+    let document = match &path {
+        Some(path) if path.exists() => Document::open(path)?,
         // A path that doesn't exist yet becomes a new document saved there.
         Some(path) => {
             let mut doc = Document::new();
-            if doc.save_as(path).is_err() {
-                eprintln!("tern: could not create {}", path.display());
-                return;
-            }
+            doc.save_as(path)?;
             doc
         }
         None => Document::new(),
@@ -86,15 +253,13 @@ fn open_window(path: Option<PathBuf>, cx: &mut App) {
         ..Default::default()
     };
 
-    let result = cx.open_window(options, |window, cx| {
+    cx.open_window(options, |window, cx| {
         let workspace = cx.new(|cx| Workspace::new(document, window, cx));
         let focus = workspace.read(cx).editor().focus_handle(cx);
         window.focus(&focus);
         workspace
-    });
-    if let Err(err) = result {
-        eprintln!("tern: failed to open window: {err}");
-    }
+    })?;
+    Ok(())
 }
 
 fn prompt_and_open(cx: &mut App) {
@@ -106,12 +271,7 @@ fn prompt_and_open(cx: &mut App) {
     });
     cx.spawn(async move |cx| {
         if let Ok(Ok(Some(paths))) = receiver.await {
-            cx.update(|cx| {
-                for path in paths {
-                    open_window(Some(path), cx);
-                }
-            })
-            .ok();
+            cx.update(|cx| open_paths(paths, cx)).ok();
         }
     })
     .detach();
@@ -128,6 +288,7 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-shift-s", SaveAs, None),
         KeyBinding::new("cmd-w", CloseWindow, None),
         KeyBinding::new("cmd-\\", ToggleOutline, None),
+        KeyBinding::new("cmd-/", ToggleView, None),
         // Editing
         KeyBinding::new("backspace", Backspace, ed),
         KeyBinding::new("shift-backspace", Backspace, ed),
@@ -239,7 +400,244 @@ fn set_menus(cx: &mut App) {
         },
         Menu {
             name: "View".into(),
-            items: vec![MenuItem::action("Toggle Outline", ToggleOutline)],
+            items: vec![
+                MenuItem::action("Toggle Source / Formatted", ToggleView),
+                MenuItem::action("Toggle Outline", ToggleOutline),
+            ],
         },
     ]);
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{Task, TestAppContext};
+
+    use super::*;
+
+    /// A fresh directory holding an empty file for each of `names`.
+    fn scratch(test: &str, names: &[&str]) -> (PathBuf, Vec<PathBuf>) {
+        let dir = std::env::temp_dir().join(format!("tern-{test}-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let files = names
+            .iter()
+            .map(|name| {
+                let path = dir.join(name);
+                std::fs::write(&path, "").unwrap();
+                path
+            })
+            .collect();
+        (dir, files)
+    }
+
+    fn open(path: &Path, cx: &mut TestAppContext) -> WindowHandle<Workspace> {
+        cx.update(|cx| {
+            open_window(Some(path.to_path_buf()), cx).unwrap();
+            window_for_path(path, cx).unwrap()
+        })
+    }
+
+    fn type_text(handle: WindowHandle<Workspace>, text: &str, cx: &mut TestAppContext) {
+        handle
+            .update(cx, |workspace, _, cx| {
+                workspace
+                    .editor()
+                    .update(cx, |editor, _| editor.document_mut().insert(text))
+            })
+            .unwrap();
+    }
+
+    /// Start a quit whose final step records that it ran.
+    fn start_quit(cx: &mut TestAppContext) -> (Task<bool>, Rc<Cell<bool>>) {
+        let quit = Rc::new(Cell::new(false));
+        let flag = quit.clone();
+        let task = cx
+            .spawn(|mut cx| async move { settle_unsaved(&mut cx, move |_| flag.set(true)).await });
+        cx.run_until_parked();
+        (task, quit)
+    }
+
+    fn answer(asked_about: &str, button: &str, cx: &mut TestAppContext) {
+        let (message, _) = cx.pending_prompt().expect("a save-changes prompt");
+        assert!(
+            message.contains(asked_about),
+            "expected {asked_about}: {message}"
+        );
+        cx.simulate_prompt_answer(button);
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    async fn quit_with_nothing_unsaved_quits_without_asking(cx: &mut TestAppContext) {
+        let (dir, files) = scratch("quit-clean", &["a.md"]);
+        open(&files[0], cx);
+        let (task, quit) = start_quit(cx);
+        assert!(!cx.has_pending_prompt());
+        assert!(task.await);
+        assert!(quit.get());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[gpui::test]
+    async fn quit_cancel_aborts(cx: &mut TestAppContext) {
+        let (dir, files) = scratch("quit-cancel", &["a.md", "b.md"]);
+        for path in &files {
+            let handle = open(path, cx);
+            type_text(handle, "x", cx);
+        }
+        let (task, quit) = start_quit(cx);
+        answer("a.md", "Cancel", cx);
+        assert!(!cx.has_pending_prompt(), "stops asking after Cancel");
+        assert!(!task.await);
+        assert!(!quit.get());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[gpui::test]
+    async fn quit_asks_again_about_edits_made_while_another_window_was_asking(
+        cx: &mut TestAppContext,
+    ) {
+        let (dir, files) = scratch("quit-rescan", &["a.md", "b.md", "c.md"]);
+        let a = open(&files[0], cx);
+        let b = open(&files[1], cx);
+        let c = open(&files[2], cx);
+        type_text(a, "x", cx);
+        type_text(b, "x", cx);
+        let (task, quit) = start_quit(cx);
+
+        answer("a.md", "Don’t Save", cx);
+        // b.md's sheet is up: edit a.md again and c.md (clean at ⌘Q).
+        type_text(a, "y", cx);
+        type_text(c, "z", cx);
+        answer("b.md", "Don’t Save", cx);
+        assert!(!quit.get(), "edits made during the prompt are not dropped");
+
+        answer("a.md", "Don’t Save", cx);
+        assert!(!quit.get());
+        answer("c.md", "Don’t Save", cx);
+        assert!(task.await);
+        assert!(quit.get());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[gpui::test]
+    async fn quit_save_writes_the_file_then_quits(cx: &mut TestAppContext) {
+        let (dir, files) = scratch("quit-save", &["a.md"]);
+        let a = open(&files[0], cx);
+        type_text(a, "x", cx);
+        let (task, quit) = start_quit(cx);
+
+        answer("a.md", "Save", cx);
+        assert!(task.await);
+        assert!(quit.get());
+        assert!(std::fs::read_to_string(&files[0]).unwrap().starts_with('x'));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[gpui::test]
+    async fn quit_stops_when_save_fails(cx: &mut TestAppContext) {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, files) = scratch("quit-save-fails", &["a.md"]);
+        let a = open(&files[0], cx);
+        type_text(a, "x", cx);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let (task, quit) = start_quit(cx);
+
+        answer("a.md", "Save", cx);
+        let (message, _) = cx.pending_prompt().expect("a save-failed alert");
+        assert_eq!(message, "The document could not be saved.");
+        cx.simulate_prompt_answer("Ok");
+        cx.run_until_parked();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!quit.get(), "quit ran although the save failed");
+        assert!(!cx.has_pending_prompt(), "no re-ask after a failed save");
+        assert!(!task.await);
+        let dirty = a
+            .update(cx, |w, _, cx| w.editor().read(cx).document().is_dirty())
+            .unwrap();
+        assert!(dirty, "the unsaved edit is still there");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[gpui::test]
+    async fn quit_asks_about_windows_opened_during_the_quit(cx: &mut TestAppContext) {
+        let (dir, files) = scratch("quit-new-window", &["a.md", "b.md"]);
+        let a = open(&files[0], cx);
+        type_text(a, "x", cx);
+        let (task, quit) = start_quit(cx);
+
+        let b = open(&files[1], cx);
+        type_text(b, "x", cx);
+        answer("a.md", "Don’t Save", cx);
+        assert!(!quit.get());
+        answer("b.md", "Cancel", cx);
+        assert!(!task.await);
+        assert!(!quit.get());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[gpui::test]
+    fn unreadable_launch_file_opens_untitled_and_explains(cx: &mut TestAppContext) {
+        let (dir, files) = scratch("open-fail", &["latin1.md"]);
+        std::fs::write(&files[0], b"caf\xe9").unwrap();
+        cx.update(|cx| open_paths(files.clone(), cx));
+        cx.run_until_parked();
+
+        let titles: Vec<String> = cx.update(|cx| {
+            workspaces(cx)
+                .map(|h| h.read(cx).unwrap().editor().read(cx).document().title())
+                .collect()
+        });
+        assert_eq!(titles, ["Untitled"]);
+        let (message, detail) = cx.pending_prompt().expect("an alert");
+        assert_eq!(message, "“latin1.md” couldn’t be opened.");
+        assert!(detail.contains("UTF-8"), "{detail}");
+        cx.simulate_prompt_answer("Ok");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[gpui::test]
+    fn open_failure_alerts_on_an_existing_window(cx: &mut TestAppContext) {
+        let (dir, files) = scratch("open-fail-running", &["good.md"]);
+        let missing_parent = dir.join("no-such-dir").join("new.md");
+        cx.update(|cx| open_paths([files[0].clone(), missing_parent], cx));
+        cx.run_until_parked();
+
+        assert_eq!(cx.update(|cx| workspaces(cx).count()), 1);
+        let (message, _) = cx.pending_prompt().expect("an alert");
+        assert_eq!(message, "“new.md” couldn’t be opened.");
+        cx.simulate_prompt_answer("Ok");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    fn paths(urls: &[&str]) -> Vec<PathBuf> {
+        file_paths_from_urls(&urls.iter().map(|u| u.to_string()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn decodes_file_urls() {
+        assert_eq!(
+            paths(&["file:///Users/me/My%20Notes/caf%C3%A9.md"]),
+            [PathBuf::from("/Users/me/My Notes/café.md")]
+        );
+    }
+
+    #[test]
+    fn keeps_order_and_skips_non_file_urls() {
+        assert_eq!(
+            paths(&[
+                "file:///a.md",
+                "https://example.com/b.md",
+                "tern://open?path=/c.md",
+                "not a url",
+                "file:///d.markdown",
+            ]),
+            [PathBuf::from("/a.md"), PathBuf::from("/d.markdown")]
+        );
+    }
+
+    #[test]
+    fn skips_remote_file_hosts() {
+        assert!(paths(&["file://server/share/a.md"]).is_empty());
+    }
 }

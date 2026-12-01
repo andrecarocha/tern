@@ -9,12 +9,23 @@ use gpui::{
 };
 use tern_core::markdown::{self, OutlineItem, Stats};
 
-use crate::editor::{Editor, EditorEvent};
+use crate::editor::{Editor, EditorEvent, ViewMode};
 use crate::theme::{Theme, fonts};
-use crate::{CloseWindow, Save, SaveAs, ToggleOutline};
+use crate::{CloseWindow, Save, SaveAs, ToggleOutline, ToggleView};
 
 const TITLEBAR_HEIGHT: f32 = 38.;
 const SIDEBAR_WIDTH: f32 = 232.;
+
+/// What a window's save-changes prompt settled on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CloseOutcome {
+    /// The document was clean or has been saved.
+    NothingToLose,
+    /// The user chose Don't Save while the document was at `version`.
+    Discard { version: u64 },
+    /// The window must stay open.
+    Cancel,
+}
 
 pub struct Workspace {
     editor: Entity<Editor>,
@@ -23,8 +34,9 @@ pub struct Workspace {
     outline: Vec<OutlineItem>,
     stats: Stats,
     analyzed_version: Option<u64>,
-    /// Set once the user chose to discard changes, so closing proceeds.
-    discard_changes: bool,
+    /// A save-changes prompt is showing; further close requests are refused
+    /// instead of stacking a second sheet.
+    close_prompt_open: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -51,8 +63,7 @@ impl Workspace {
 
         let weak = cx.entity().downgrade();
         window.on_window_should_close(cx, move |window, cx| {
-            weak.update(cx, |this, cx| this.should_close(window, cx))
-                .unwrap_or(true)
+            weak.update(cx, |this, cx| this.close(window, cx)).is_err()
         });
 
         let mut this = Self {
@@ -62,7 +73,7 @@ impl Workspace {
             outline: Vec::new(),
             stats: Stats::default(),
             analyzed_version: None,
-            discard_changes: false,
+            close_prompt_open: false,
             _subscriptions: subscriptions,
         };
         this.refresh(window, cx);
@@ -161,21 +172,47 @@ impl Workspace {
     }
 
     fn close_window(&mut self, _: &CloseWindow, window: &mut Window, cx: &mut Context<Self>) {
-        if self.should_close(window, cx) {
-            window.remove_window();
-        }
+        self.close(window, cx);
     }
 
-    /// Ask to save unsaved changes. Returns `true` if the window may close now.
-    fn should_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    /// Close the window once [`Self::confirm_close`] allows it.
+    fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let confirm = self.confirm_close(window, cx);
+        cx.spawn_in(window, async move |_, cx| {
+            if confirm.await != CloseOutcome::Cancel {
+                cx.update(|window, _| window.remove_window()).ok();
+            }
+        })
+        .detach();
+    }
+
+    /// The document's version if it has unsaved changes.
+    pub fn unsaved_version(&self, cx: &App) -> Option<u64> {
         let doc = self.editor.read(cx).document();
-        if !doc.is_dirty() || self.discard_changes {
-            return true;
+        doc.is_dirty().then(|| doc.version())
+    }
+
+    /// Ask to save unsaved changes, unless a save-changes prompt is already
+    /// showing, which counts as Cancel.
+    pub fn confirm_close(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<CloseOutcome> {
+        let doc = self.editor.read(cx).document();
+        if !doc.is_dirty() {
+            return Task::ready(CloseOutcome::NothingToLose);
         }
+        if self.close_prompt_open {
+            return Task::ready(CloseOutcome::Cancel);
+        }
+        let version = doc.version();
         let message = format!(
             "Do you want to save the changes you made to “{}”?",
             doc.title()
         );
+        self.close_prompt_open = true;
+        window.activate_window();
         let answer = window.prompt(
             PromptLevel::Warning,
             &message,
@@ -183,33 +220,40 @@ impl Workspace {
             &["Save", "Don’t Save", "Cancel"],
             cx,
         );
-        cx.spawn_in(window, async move |this, cx| match answer.await {
-            Ok(0) => {
-                let Ok(saved) =
-                    this.update_in(cx, |this, window, cx| this.save_document(false, window, cx))
-                else {
-                    return;
-                };
-                if saved.await {
-                    this.update_in(cx, |_, window, _| window.remove_window())
-                        .ok();
+        cx.spawn_in(window, async move |this, cx| {
+            let outcome = match answer.await {
+                Ok(0) => {
+                    let save = this
+                        .update_in(cx, |this, window, cx| this.save_document(false, window, cx));
+                    let saved = match save {
+                        Ok(saved) => saved.await,
+                        Err(_) => false,
+                    };
+                    if saved {
+                        CloseOutcome::NothingToLose
+                    } else {
+                        CloseOutcome::Cancel
+                    }
                 }
-            }
-            Ok(1) => {
-                this.update_in(cx, |this, window, _| {
-                    this.discard_changes = true;
-                    window.remove_window();
-                })
+                Ok(1) => CloseOutcome::Discard { version },
+                _ => CloseOutcome::Cancel,
+            };
+            this.update(cx, |this, _| this.close_prompt_open = false)
                 .ok();
-            }
-            _ => {}
+            outcome
         })
-        .detach();
-        false
+    }
+
+    fn set_view_mode(&mut self, mode: ViewMode, window: &mut Window, cx: &mut Context<Self>) {
+        self.editor
+            .update(cx, |editor, cx| editor.set_view_mode(mode, cx));
+        window.focus(&self.editor.focus_handle(cx));
+        cx.notify();
     }
 
     fn render_titlebar(&self, cx: &Context<Self>) -> impl IntoElement {
-        let doc = self.editor.read(cx).document();
+        let editor = self.editor.read(cx);
+        let doc = editor.document();
         let title = if doc.is_dirty() {
             format!("{} — Edited", doc.title())
         } else {
@@ -218,6 +262,7 @@ impl Workspace {
         div()
             .h(px(TITLEBAR_HEIGHT))
             .flex_none()
+            .relative()
             .flex()
             .items_center()
             .justify_center()
@@ -226,6 +271,51 @@ impl Workspace {
             .text_size(px(13.))
             .text_color(self.theme.text_muted)
             .child(title)
+            .child(
+                div()
+                    .absolute()
+                    .right(px(12.))
+                    .top_0()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .child(self.render_view_switch(editor.view_mode(), cx)),
+            )
+    }
+
+    fn render_view_switch(&self, current: ViewMode, cx: &Context<Self>) -> impl IntoElement {
+        let theme = &self.theme;
+        let segment = |mode: ViewMode, label: &'static str| {
+            let active = mode == current;
+            div()
+                .id(label)
+                .px(px(10.))
+                .h(px(20.))
+                .flex()
+                .items_center()
+                .rounded(px(4.))
+                .text_size(px(12.))
+                .cursor_pointer()
+                .when(active, |el| {
+                    el.bg(theme.background).text_color(theme.text).shadow_sm()
+                })
+                .when(!active, |el| {
+                    el.text_color(theme.text_muted)
+                        .hover(|s| s.text_color(theme.text))
+                })
+                .on_click(
+                    cx.listener(move |this, _, window, cx| this.set_view_mode(mode, window, cx)),
+                )
+                .child(label)
+        };
+        div()
+            .flex()
+            .p(px(2.))
+            .gap(px(2.))
+            .rounded(px(6.))
+            .bg(theme.code_background)
+            .child(segment(ViewMode::Source, "Source"))
+            .child(segment(ViewMode::Formatted, "Formatted"))
     }
 
     fn render_outline(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -334,6 +424,13 @@ impl Render for Workspace {
                 this.show_outline = !this.show_outline;
                 cx.notify();
             }))
+            .on_action(cx.listener(|this, _: &ToggleView, window, cx| {
+                let mode = match this.editor.read(cx).view_mode() {
+                    ViewMode::Source => ViewMode::Formatted,
+                    ViewMode::Formatted => ViewMode::Source,
+                };
+                this.set_view_mode(mode, window, cx);
+            }))
             .child(self.render_titlebar(cx))
             .child(
                 div()
@@ -349,4 +446,109 @@ impl Render for Workspace {
 
 fn dirs_home() -> Option<PathBuf> {
     std::env::var_os("HOME").map(PathBuf::from)
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{TestAppContext, WindowHandle};
+    use tern_core::Document;
+
+    use super::*;
+
+    fn untitled(cx: &mut TestAppContext) -> WindowHandle<Workspace> {
+        cx.add_window(|window, cx| Workspace::new(Document::new(), window, cx))
+    }
+
+    fn type_text(handle: WindowHandle<Workspace>, text: &str, cx: &mut TestAppContext) {
+        handle
+            .update(cx, |workspace, _, cx| {
+                workspace
+                    .editor()
+                    .update(cx, |editor, _| editor.document_mut().insert(text))
+            })
+            .unwrap();
+    }
+
+    fn confirm(handle: WindowHandle<Workspace>, cx: &mut TestAppContext) -> Task<CloseOutcome> {
+        let task = handle
+            .update(cx, |workspace, window, cx| {
+                workspace.confirm_close(window, cx)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        task
+    }
+
+    fn version(handle: WindowHandle<Workspace>, cx: &mut TestAppContext) -> u64 {
+        handle
+            .read_with(cx, |workspace, cx| {
+                workspace.editor().read(cx).document().version()
+            })
+            .unwrap()
+    }
+
+    #[gpui::test]
+    async fn clean_document_closes_without_asking(cx: &mut TestAppContext) {
+        let handle = untitled(cx);
+        let outcome = confirm(handle, cx);
+        assert!(!cx.has_pending_prompt());
+        assert_eq!(outcome.await, CloseOutcome::NothingToLose);
+    }
+
+    #[gpui::test]
+    async fn dont_save_discards_the_version_it_was_asked_about(cx: &mut TestAppContext) {
+        let handle = untitled(cx);
+        type_text(handle, "draft", cx);
+        let outcome = confirm(handle, cx);
+        let (message, _) = cx.pending_prompt().expect("asks before closing");
+        assert!(message.contains("“Untitled”"), "{message}");
+        cx.simulate_prompt_answer("Don’t Save");
+        let version = version(handle, cx);
+        assert_eq!(outcome.await, CloseOutcome::Discard { version });
+    }
+
+    #[gpui::test]
+    async fn cancel_resolves_to_cancel(cx: &mut TestAppContext) {
+        let handle = untitled(cx);
+        type_text(handle, "draft", cx);
+        let outcome = confirm(handle, cx);
+        cx.simulate_prompt_answer("Cancel");
+        assert_eq!(outcome.await, CloseOutcome::Cancel);
+    }
+
+    #[gpui::test]
+    async fn save_writes_the_file_before_closing(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("tern-ws-save-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("note.md");
+        std::fs::write(&path, "").unwrap();
+        let document = Document::open(&path).unwrap();
+        let handle = cx.add_window(|window, cx| Workspace::new(document, window, cx));
+        type_text(handle, "kept", cx);
+        let outcome = confirm(handle, cx);
+        cx.simulate_prompt_answer("Save");
+        assert_eq!(outcome.await, CloseOutcome::NothingToLose);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "kept");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[gpui::test]
+    async fn a_second_request_while_asking_is_refused_without_a_second_sheet(
+        cx: &mut TestAppContext,
+    ) {
+        let handle = untitled(cx);
+        type_text(handle, "draft", cx);
+        let first = confirm(handle, cx);
+        let second = confirm(handle, cx);
+        assert_eq!(second.await, CloseOutcome::Cancel);
+
+        cx.simulate_prompt_answer("Cancel");
+        assert!(!cx.has_pending_prompt(), "only one sheet was shown");
+        assert_eq!(first.await, CloseOutcome::Cancel);
+
+        let third = confirm(handle, cx);
+        assert!(cx.has_pending_prompt(), "asks again once answered");
+        cx.simulate_prompt_answer("Don’t Save");
+        assert!(matches!(third.await, CloseOutcome::Discard { .. }));
+    }
 }

@@ -16,6 +16,12 @@ There's no web view or Electron.
 - **Live Markdown styling.** Headings grow, bold is bold, and code is mono, all
   inline as you type. Markup characters (`#`, `**`, backticks) fade into the
   background so the text stays the focus.
+- **Source or Formatted.** ⌘/ (or the switch in the titlebar) flips between
+  the raw source and a live preview that hides markup (escapes, autolink
+  brackets, reference labels and definitions included), decodes entities
+  such as `&copy;`, draws bullets and checkboxes, and renders tables as
+  grids. The preview stays editable: the block you're editing shows its
+  Markdown, everything else stays formatted.
 - **Fast by design.** Only the lines on screen are laid out and painted. The
   text lives in a rope, so edits stay cheap in multi-megabyte files.
 - **Writer-friendly editing.** Lists, task lists, numbered lists and quotes
@@ -27,12 +33,13 @@ There's no web view or Electron.
   that follow the system, IME and emoji-picker support, and Mac keybindings
   (⌥ word motion, ⌘ line motion, Emacs-style ⌃A/⌃E).
 - **Safe saves.** Files are written atomically, and Tern asks before discarding
-  unsaved changes when you close a window.
+  unsaved changes when you close a window or quit.
 
 ## Building
 
 Requirements: macOS 11+, a recent stable [Rust toolchain](https://rustup.rs), and
-Xcode (or the Xcode Command Line Tools, for the Metal shader compiler).
+the Xcode Command Line Tools. Full Xcode isn't needed: Metal shaders are
+compiled when the app starts.
 
 ```sh
 git clone https://github.com/andrecarocha/tern
@@ -41,13 +48,15 @@ cargo run --release -- README.md    # open a file
 cargo run --release                 # new untitled document
 ```
 
-To build a `.app` bundle:
+To build an ad-hoc signed `Tern.app` that opens Markdown files from Finder:
 
 ```sh
-cargo install cargo-bundle
-cargo bundle --release -p tern
-open target/release/bundle/osx/Tern.app
+script/bundle-mac
+open target/release/Tern.app
 ```
+
+The icon is generated from `assets/icon/make-icon.swift`; run
+`swift assets/icon/make-icon.swift` after editing it.
 
 ## Keyboard shortcuts
 
@@ -59,6 +68,7 @@ open target/release/bundle/osx/Tern.app
 | Heading 1 / 2 / 3 / Paragraph | ⌘1 / ⌘2 / ⌘3 / ⌘0 |
 | Indent / Outdent | Tab / ⇧Tab |
 | Toggle outline | ⌘\\ |
+| Toggle Source / Formatted | ⌘/ |
 | Undo / Redo | ⌘Z / ⇧⌘Z |
 
 ## Project layout
@@ -71,6 +81,10 @@ crates/
 docs/
   ARCHITECTURE.md   How the pieces fit together and why
   ROADMAP.md        What's next
+script/
+  bundle-mac        Builds and signs target/release/Tern.app
+assets/icon/
+  make-icon.swift   Draws the app icon and writes Tern.icns
 ```
 
 `tern_core` has no UI dependencies, so you can develop and test the editing

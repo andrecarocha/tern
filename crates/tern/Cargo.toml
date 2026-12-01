@@ -15,10 +15,8 @@ tern_core.workspace = true
 gpui.workspace = true
 anyhow.workspace = true
 env_logger.workspace = true
+futures.workspace = true
+url.workspace = true
 
-[package.metadata.bundle]
-name = "Tern"
-identifier = "dev.tern.Tern"
-category = "public.app-category.productivity"
-short_description = "A blazing-fast, native Markdown editor"
-osx_minimum_system_version = "11.0"
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }

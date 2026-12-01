@@ -9,7 +9,9 @@
 //! - GPUI's frame-to-frame line layout cache makes re-shaping unchanged lines
 //!   nearly free.
 
+use std::collections::HashMap;
 use std::ops::Range;
+use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
@@ -20,8 +22,10 @@ use gpui::{
     StrikethroughStyle, Style, Task, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window,
     WrappedLine, actions, div, fill, font, point, prelude::*, px, relative, size,
 };
-use tern_core::markdown::{self, Span};
-use tern_core::{Document, Selection};
+use tern_core::live::{DisplayLine, LineKind, LinePlan, Live, TableRow, TaskBox};
+use tern_core::markdown::{self, Span, Structure};
+use tern_core::table::{Align, Inline};
+use tern_core::{Document, EditKind, Selection};
 
 use crate::theme::{Theme, fonts};
 
@@ -77,6 +81,19 @@ actions!(
 const PAD_X: Pixels = px(48.);
 const PAD_TOP: Pixels = px(40.);
 const CURSOR_BLINK: Duration = Duration::from_millis(530);
+const CELL_PAD_X: Pixels = px(10.);
+const CELL_PAD_Y: Pixels = px(5.);
+const CELL_LINE_HEIGHT: f32 = 1.45;
+const TABLE_COLUMNS_CACHE: usize = 256;
+
+/// Source shows every byte as typed. Formatted is a live preview: markup is
+/// hidden everywhere except the block being edited.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ViewMode {
+    #[default]
+    Source,
+    Formatted,
+}
 
 /// Emitted whenever content or selection changes, so chrome (outline, status
 /// bar, window title) can refresh without re-rendering on every cursor blink.
@@ -90,7 +107,18 @@ pub struct Editor {
     theme: Theme,
 
     highlights: Vec<Span>,
+    structure: Structure,
     highlights_version: Option<u64>,
+
+    mode: ViewMode,
+    /// Lines showing raw source in Formatted mode, from the selection. Kept
+    /// as a field so it can stay frozen while a mouse selection is in
+    /// progress: revealing raw source mid-drag would reflow the text under
+    /// the pointer.
+    active_lines: Range<usize>,
+    /// Column widths keyed by `Table::content_hash`, so edits elsewhere don't
+    /// force re-measuring every visible table.
+    table_columns: HashMap<u64, TableWidths>,
 
     scroll_y: Pixels,
     /// Measured height of each logical line at `measured_wrap_width`.
@@ -105,6 +133,10 @@ pub struct Editor {
     /// Remembered x position for consecutive up/down presses.
     goal_x: Option<Pixels>,
     selecting: bool,
+    /// Where the last single click landed. A double or triple click in either
+    /// mode reuses its offset, since in Formatted the first click's mouse-up
+    /// can reveal or hide markup and move the text under the pointer.
+    last_press: Option<Press>,
 
     cursor_visible: bool,
     blink_epoch: usize,
@@ -122,10 +154,125 @@ struct LaidLine {
     code_block: bool,
     quote: bool,
     is_last: bool,
+    live: Option<LiveLine>,
 }
+
+/// How a Formatted-mode line differs from its source.
+#[derive(Clone)]
+enum LiveLine {
+    /// `wrapped` was shaped from `map.text`, not the source line.
+    Mapped {
+        map: Rc<DisplayLine>,
+        task: Option<TaskBox>,
+    },
+    Rule,
+    Grid(Rc<GridRow>),
+}
+
+/// Natural widths depend only on the cells, so they outlive a wrap-width
+/// change. Only the fit to the text column is redone.
+struct TableWidths {
+    natural: Vec<Pixels>,
+    fitted: (Pixels, Rc<TableColumns>),
+}
+
+struct TableColumns {
+    /// Left edge and width of each column, relative to the table.
+    columns: Vec<(Pixels, Pixels)>,
+    width: Pixels,
+}
+
+struct GridRow {
+    columns: Rc<TableColumns>,
+    cells: Vec<GridCell>,
+    header: bool,
+    last: bool,
+    line_height: Pixels,
+}
+
+struct GridCell {
+    text: WrappedLine,
+    align: TextAlign,
+    /// Buffer range of the cell's source text, trimmed of padding.
+    source: Range<usize>,
+    /// The cell has no markup, so display offsets equal source offsets.
+    plain: bool,
+}
+
+struct LineFont {
+    /// Index of the first highlight span touching the line.
+    first: usize,
+    style: markdown::Style,
+    heading: u8,
+    font_size: Pixels,
+    line_height: Pixels,
+}
+
+impl GridRow {
+    fn height(&self) -> Pixels {
+        let text = self
+            .cells
+            .iter()
+            .map(|c| c.text.size(self.line_height).height)
+            .fold(self.line_height, Pixels::max);
+        text + CELL_PAD_Y * 2.
+    }
+
+    /// Buffer offset for a click at `local` (relative to the row's origin):
+    /// the matching spot in the clicked cell's source when the cell has no
+    /// markup, otherwise the start of its text.
+    fn index_for_point(&self, local: Point<Pixels>) -> usize {
+        let col = self
+            .columns
+            .columns
+            .iter()
+            .position(|&(x, w)| local.x < x + w)
+            .unwrap_or(self.cells.len().saturating_sub(1));
+        let Some(cell) = self.cells.get(col) else {
+            return 0;
+        };
+        if !cell.plain {
+            return cell.source.start;
+        }
+        let (x, width) = self.columns.columns[col];
+        let inner = width - CELL_PAD_X * 2.;
+        let shift = match cell.align {
+            TextAlign::Left => px(0.),
+            TextAlign::Center => (inner - cell.text.width()) / 2.,
+            TextAlign::Right => inner - cell.text.width(),
+        };
+        let at = point(local.x - x - CELL_PAD_X - shift, local.y - CELL_PAD_Y);
+        match cell.text.closest_index_for_position(at, self.line_height) {
+            Ok(ix) | Err(ix) => cell.source.start + ix.min(cell.source.len()),
+        }
+    }
+}
+
+impl LaidLine {
+    /// Index into `wrapped` for a line-relative buffer offset.
+    fn display_ix(&self, local: usize) -> usize {
+        match &self.live {
+            Some(LiveLine::Mapped { map, .. }) => map.to_display(local),
+            Some(_) => 0,
+            None => local,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Press {
+    position: Point<Pixels>,
+    offset: usize,
+    version: u64,
+}
+
+/// How far a follow-up click may drift and still count as the same press.
+const PRESS_SLOP: Pixels = px(4.);
 
 #[derive(Clone)]
 struct EditorLayout {
+    /// Document version the layout was built from.
+    version: u64,
     wrap_width: Pixels,
     lines: Vec<LaidLine>,
     first_line_ix: usize,
@@ -140,7 +287,11 @@ impl Editor {
             focus_handle: cx.focus_handle(),
             theme,
             highlights: Vec::new(),
+            structure: Structure::default(),
             highlights_version: None,
+            mode: ViewMode::Source,
+            active_lines: 0..0,
+            table_columns: HashMap::new(),
             scroll_y: px(0.),
             line_heights: Vec::new(),
             measured_wrap_width: px(0.),
@@ -150,6 +301,7 @@ impl Editor {
             marked_range: None,
             goal_x: None,
             selecting: false,
+            last_press: None,
             cursor_visible: true,
             blink_epoch: 0,
             _blink_task: None,
@@ -168,6 +320,22 @@ impl Editor {
 
     pub fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
         self.theme = theme;
+        cx.notify();
+    }
+
+    pub fn view_mode(&self) -> ViewMode {
+        self.mode
+    }
+
+    /// Switch presentation, keeping the caret and the top visible line.
+    pub fn set_view_mode(&mut self, mode: ViewMode, cx: &mut Context<Self>) {
+        if self.mode == mode {
+            return;
+        }
+        self.mode = mode;
+        if let Some(layout) = &self.layout {
+            self.scroll_to_line = Some(layout.first_line_ix);
+        }
         cx.notify();
     }
 
@@ -244,9 +412,13 @@ impl Editor {
     fn refresh_highlights(&mut self) {
         let version = self.document.version();
         if self.highlights_version != Some(version) {
-            self.highlights = markdown::highlight(&self.document.text());
+            (self.highlights, self.structure) = markdown::analyze(&self.document.text());
             self.highlights_version = Some(version);
         }
+    }
+
+    fn live(&self) -> Live<'_> {
+        Live::new(self.document.buffer(), &self.highlights, &self.structure)
     }
 
     // ---- motions that need layout ---------------------------------------
@@ -264,7 +436,7 @@ impl Editor {
         let line = self.laid_line_for_offset(offset)?;
         let pos = line
             .wrapped
-            .position_for_index(offset - line.start, line.line_height)?;
+            .position_for_index(line.display_ix(offset - line.start), line.line_height)?;
         Some((line.origin + pos, line.line_height))
     }
 
@@ -281,19 +453,62 @@ impl Editor {
         if position.y >= last.origin.y + last.height && last.is_last {
             return self.document.buffer().len();
         }
+        // Collapsed lines have no height and can't be hit.
         let line = layout
             .lines
             .iter()
-            .find(|l| position.y < l.origin.y + l.height)
+            .find(|l| l.height > px(0.) && position.y < l.origin.y + l.height)
             .unwrap_or(last);
-        let local_y = (position.y - line.origin.y).clamp(px(0.), line.height - px(1.));
+        let local_y =
+            (position.y - line.origin.y).clamp(px(0.), (line.height - px(1.)).max(px(0.)));
         let local = point(position.x - line.origin.x, local_y);
-        match line
+        if let Some(LiveLine::Grid(row)) = &line.live {
+            return row.index_for_point(local);
+        }
+        let (ix, past_end) = match line
             .wrapped
             .closest_index_for_position(local, line.line_height)
         {
-            Ok(ix) | Err(ix) => line.start + ix.min(line.len),
+            Ok(ix) => (ix, false),
+            Err(ix) => (ix, true),
+        };
+        match &line.live {
+            // Past the end of the drawn text, land after any hidden closing
+            // markup too.
+            Some(LiveLine::Mapped { map, .. }) if past_end && ix >= map.text.len() => {
+                line.start + line.len
+            }
+            Some(LiveLine::Mapped { map, .. }) => line.start + map.to_buffer(ix).min(line.len),
+            Some(_) => line.start,
+            None => line.start + ix.min(line.len),
         }
+    }
+
+    /// Buffer range of the task checkbox drawn under `position`.
+    fn task_box_at(&self, position: Point<Pixels>) -> Option<Range<usize>> {
+        let layout = self.layout.as_ref()?;
+        if layout.version != self.document.version() {
+            return None;
+        }
+        let line = layout
+            .lines
+            .iter()
+            .find(|l| position.y >= l.origin.y && position.y < l.origin.y + l.height)?;
+        let Some(LiveLine::Mapped {
+            map,
+            task: Some(task),
+        }) = &line.live
+        else {
+            return None;
+        };
+        let ix = line
+            .wrapped
+            .index_for_position(position - line.origin, line.line_height)
+            .ok()?;
+        let shown = map.to_display(task.range.start)..map.to_display(task.range.end);
+        shown
+            .contains(&ix)
+            .then(|| line.start + task.range.start..line.start + task.range.end)
     }
 
     fn move_vertically(&mut self, down: bool, extend: bool, cx: &mut Context<Self>) {
@@ -350,7 +565,42 @@ impl Editor {
         cx: &mut Context<Self>,
     ) {
         window.focus(&self.focus_handle);
-        let offset = self.index_for_point(event.position);
+        // Every click on a box toggles it, so a double click toggles twice
+        // rather than selecting a word.
+        if !event.modifiers.shift
+            && let Some(range) = self.task_box_at(event.position)
+        {
+            let mark = match self.document.buffer().slice(range.clone()).as_str() {
+                "[ ]" => "[x]",
+                "[x]" | "[X]" => "[ ]",
+                _ => return,
+            };
+            self.apply(cx, |doc| {
+                let selection = doc.selection();
+                doc.edit(range, mark, EditKind::Other, selection);
+            });
+            self.autoscroll = false;
+            return;
+        }
+        let version = self.document.version();
+        let offset = match self.last_press {
+            Some(press)
+                if event.click_count > 1
+                    && press.version == version
+                    && (event.position.x - press.position.x).abs() <= PRESS_SLOP
+                    && (event.position.y - press.position.y).abs() <= PRESS_SLOP =>
+            {
+                press.offset
+            }
+            _ => self.index_for_point(event.position),
+        };
+        if event.click_count <= 1 {
+            self.last_press = Some(Press {
+                position: event.position,
+                offset,
+                version,
+            });
+        }
         match event.click_count {
             2 => {
                 let word = self.document.buffer().word_range_at(offset);
@@ -385,8 +635,12 @@ impl Editor {
         }
     }
 
-    fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
-        self.selecting = false;
+    fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.selecting {
+            self.selecting = false;
+            // Reveal the raw source the selection now touches.
+            cx.notify();
+        }
     }
 
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -441,6 +695,15 @@ impl Editor {
             self.line_heights.clear();
             self.measured_wrap_width = wrap_width;
         }
+        if !self.selecting {
+            self.active_lines = match self.mode {
+                ViewMode::Source => 0..0,
+                ViewMode::Formatted => {
+                    let sel = self.document.selection().range();
+                    self.live().active_for_selection(sel)
+                }
+            };
+        }
         self.line_heights.resize(line_count, default_lh);
 
         let viewport_h = bounds.size.height;
@@ -481,8 +744,18 @@ impl Editor {
 
         let mut lines = Vec::new();
         while ix < line_count && y < self.scroll_y + viewport_h {
-            let laid = self.shape_line(ix, wrap_width, window);
-            let height = laid.0.size(laid.1).height.max(laid.1);
+            let plan = match self.mode {
+                ViewMode::Source => None,
+                ViewMode::Formatted => self.live().line(ix, &self.active_lines),
+            };
+            let (laid, height, live) = match plan {
+                None => {
+                    let laid = self.shape_line(ix, wrap_width, window);
+                    let height = laid.0.size(laid.1).height.max(laid.1);
+                    (laid, height, None)
+                }
+                Some(plan) => self.shape_live_line(ix, &plan, wrap_width, window),
+            };
             self.line_heights[ix] = height;
             let range = self.document.buffer().line_range(ix);
             lines.push(LaidLine {
@@ -495,12 +768,14 @@ impl Editor {
                 code_block: laid.2.code_block,
                 quote: laid.2.quote,
                 is_last: ix + 1 == line_count,
+                live,
             });
             y += height;
             ix += 1;
         }
 
         EditorLayout {
+            version: self.document.version(),
             wrap_width,
             lines,
             first_line_ix,
@@ -518,34 +793,13 @@ impl Editor {
         let buffer = self.document.buffer();
         let range = buffer.line_range(ix);
         let text: SharedString = buffer.slice(range.clone()).into();
-
-        let first = self
-            .highlights
-            .partition_point(|s| s.range.end <= range.start);
-        let line_style = self
-            .highlights
-            .get(first)
-            .filter(|s| s.range.start <= range.start)
-            .map(|s| s.style)
-            .unwrap_or_default();
-
-        let heading = if range.is_empty() {
-            0
-        } else {
-            line_style.heading
-        };
-        let mut font_size = fonts::BODY_SIZE * fonts::heading_scale(heading);
-        let mut line_height_ratio = if heading > 0 {
-            1.35
-        } else {
-            fonts::LINE_HEIGHT
-        };
-        if line_style.code_block {
-            font_size *= 0.9;
-            line_height_ratio = 1.5;
-        }
-        let font_size = px(font_size);
-        let line_height = font_size * line_height_ratio;
+        let LineFont {
+            first,
+            style: line_style,
+            heading,
+            font_size,
+            line_height,
+        } = self.line_font(&range);
 
         // Build styled runs for this line, splitting at the IME marked range.
         let mut runs: Vec<TextRun> = Vec::new();
@@ -585,6 +839,269 @@ impl Editor {
             .and_then(|lines| lines.into_iter().next())
             .unwrap_or_default();
         (shaped, line_height, line_style)
+    }
+
+    /// Font metrics for the line at `range`, from the style at its start.
+    fn line_font(&self, range: &Range<usize>) -> LineFont {
+        let first = self
+            .highlights
+            .partition_point(|s| s.range.end <= range.start);
+        let style = self
+            .highlights
+            .get(first)
+            .filter(|s| s.range.start <= range.start)
+            .map(|s| s.style)
+            .unwrap_or_default();
+
+        let heading = if range.is_empty() { 0 } else { style.heading };
+        let mut font_size = fonts::BODY_SIZE * fonts::heading_scale(heading);
+        let mut line_height_ratio = if heading > 0 {
+            1.35
+        } else {
+            fonts::LINE_HEIGHT
+        };
+        if style.code_block {
+            font_size *= 0.9;
+            line_height_ratio = 1.5;
+        }
+        let font_size = px(font_size);
+        LineFont {
+            first,
+            style,
+            heading,
+            font_size,
+            line_height: font_size * line_height_ratio,
+        }
+    }
+
+    /// Shape a Formatted-mode line that differs from its source. Returns the
+    /// same triple as `shape_line`, plus the line's height and decoration.
+    fn shape_live_line(
+        &mut self,
+        ix: usize,
+        plan: &LinePlan,
+        wrap_width: Pixels,
+        window: &mut Window,
+    ) -> (
+        (WrappedLine, Pixels, markdown::Style),
+        Pixels,
+        Option<LiveLine>,
+    ) {
+        let range = self.document.buffer().line_range(ix);
+        let font = self.line_font(&range);
+        let empty = |height| {
+            (
+                (WrappedLine::default(), font.line_height, font.style),
+                height,
+                None,
+            )
+        };
+        match plan.kind {
+            LineKind::Collapsed => empty(px(0.)),
+            LineKind::Rule => {
+                let line_height = self.default_line_height();
+                (
+                    (WrappedLine::default(), line_height, font.style),
+                    line_height,
+                    Some(LiveLine::Rule),
+                )
+            }
+            LineKind::TableRow { table, row } => {
+                let Some(row) = self.grid_row(table, row, wrap_width, window) else {
+                    return empty(px(0.));
+                };
+                let height = row.height();
+                let live = Some(LiveLine::Grid(Rc::new(row)));
+                (
+                    (WrappedLine::default(), font.line_height, font.style),
+                    height,
+                    live,
+                )
+            }
+            LineKind::Text => {
+                let source = self.document.buffer().slice(range.clone());
+                let map = DisplayLine::new(&source, &plan.replace);
+                let mut runs = Vec::new();
+                for segment in &map.segments {
+                    let start = range.start + segment.buffer.start;
+                    let end = range.start + segment.buffer.end;
+                    let spans = self.highlights[font.first..]
+                        .iter()
+                        .skip_while(|s| s.range.end <= start)
+                        .take_while(|s| s.range.start < end);
+                    if segment.substituted {
+                        if let Some(span) = spans.into_iter().next()
+                            && !segment.display.is_empty()
+                        {
+                            runs.push(self.text_run(
+                                &span.style,
+                                font.heading,
+                                segment.display.len(),
+                                false,
+                            ));
+                        }
+                        continue;
+                    }
+                    for span in spans {
+                        let len = span.range.end.min(end) - span.range.start.max(start);
+                        runs.push(self.text_run(&span.style, font.heading, len, false));
+                    }
+                }
+                if runs.is_empty() {
+                    runs.push(self.text_run(&font.style, font.heading, 0, false));
+                }
+                let wrapped = window
+                    .text_system()
+                    .shape_text(
+                        map.text.clone().into(),
+                        font.font_size,
+                        &runs,
+                        Some(wrap_width),
+                        None,
+                    )
+                    .ok()
+                    .and_then(|lines| lines.into_iter().next())
+                    .unwrap_or_default();
+                let height = wrapped.size(font.line_height).height.max(font.line_height);
+                let live = Some(LiveLine::Mapped {
+                    map: Rc::new(map),
+                    task: plan.task.clone(),
+                });
+                ((wrapped, font.line_height, font.style), height, live)
+            }
+        }
+    }
+
+    /// Lay out one row of a table grid. The delimiter row has no grid row;
+    /// it collapses into the border under the header.
+    fn grid_row(
+        &mut self,
+        table_ix: usize,
+        row: TableRow,
+        wrap_width: Pixels,
+        window: &mut Window,
+    ) -> Option<GridRow> {
+        let columns = self.table_columns(table_ix, wrap_width, window)?;
+        let table = &self.structure.tables[table_ix];
+        let (cells, header) = match row {
+            TableRow::Head => (&table.head, true),
+            TableRow::Body(r) => (table.rows.get(r)?, false),
+            TableRow::Delimiter => return None,
+        };
+        let last = match row {
+            TableRow::Body(r) => r + 1 == table.rows.len(),
+            _ => table.rows.is_empty(),
+        };
+        let font_size = px(fonts::BODY_SIZE);
+        let buffer = self.document.buffer();
+        let cells = cells
+            .iter()
+            .zip(&columns.columns)
+            .enumerate()
+            .map(|(col, (cell, &(_, width)))| {
+                let runs = self.cell_runs(&cell.content, header);
+                let text = window
+                    .text_system()
+                    .shape_text(
+                        cell.content.text.clone().into(),
+                        font_size,
+                        &runs,
+                        Some((width - CELL_PAD_X * 2.).max(px(1.))),
+                        None,
+                    )
+                    .ok()
+                    .and_then(|lines| lines.into_iter().next())
+                    .unwrap_or_default();
+                let raw = buffer.slice(cell.range.clone());
+                let lead = raw.len() - raw.trim_start_matches(['|', ' ', '\t']).len();
+                let trimmed = raw[lead..].trim_end_matches(['|', ' ', '\t']);
+                let start = cell.range.start + lead;
+                GridCell {
+                    text,
+                    align: match table.align.get(col) {
+                        Some(Align::Center) => TextAlign::Center,
+                        Some(Align::Right) => TextAlign::Right,
+                        _ => TextAlign::Left,
+                    },
+                    source: start..start + trimmed.len(),
+                    plain: trimmed == cell.content.text,
+                }
+            })
+            .collect();
+        Some(GridRow {
+            columns,
+            cells,
+            header,
+            last,
+            line_height: font_size * CELL_LINE_HEIGHT,
+        })
+    }
+
+    /// Columns sized to their widest cell, then fitted to the text column.
+    fn table_columns(
+        &mut self,
+        table_ix: usize,
+        wrap_width: Pixels,
+        window: &mut Window,
+    ) -> Option<Rc<TableColumns>> {
+        let table = self.structure.tables.get(table_ix)?;
+        let key = table.content_hash;
+        if let Some(widths) = self.table_columns.get_mut(&key) {
+            if widths.fitted.0 != wrap_width {
+                widths.fitted = (wrap_width, fit_columns(&widths.natural, wrap_width));
+            }
+            return Some(widths.fitted.1.clone());
+        }
+        let mut natural = vec![px(0.); table.head.len()];
+        let rows =
+            std::iter::once((&table.head, true)).chain(table.rows.iter().map(|row| (row, false)));
+        for (row, header) in rows {
+            for (col, cell) in row.iter().enumerate() {
+                let runs = self.cell_runs(&cell.content, header);
+                let width = window
+                    .text_system()
+                    .shape_text(
+                        cell.content.text.clone().into(),
+                        px(fonts::BODY_SIZE),
+                        &runs,
+                        None,
+                        None,
+                    )
+                    .ok()
+                    .and_then(|lines| lines.into_iter().next())
+                    .map_or(px(0.), |line| line.width());
+                natural[col] = natural[col].max(width.ceil() + CELL_PAD_X * 2.);
+            }
+        }
+        let columns = fit_columns(&natural, wrap_width);
+        // Edits inside tables leave stale layouts behind; bound them.
+        if self.table_columns.len() >= TABLE_COLUMNS_CACHE {
+            self.table_columns.clear();
+        }
+        self.table_columns.insert(
+            key,
+            TableWidths {
+                natural,
+                fitted: (wrap_width, columns.clone()),
+            },
+        );
+        Some(columns)
+    }
+
+    fn cell_runs(&self, content: &Inline, header: bool) -> Vec<TextRun> {
+        let mut runs: Vec<TextRun> = content
+            .runs
+            .iter()
+            .map(|run| {
+                let mut style = run.style;
+                style.strong |= header;
+                self.text_run(&style, 0, run.len, false)
+            })
+            .collect();
+        if runs.is_empty() {
+            runs.push(self.text_run(&markdown::Style::default(), 0, 0, false));
+        }
+        runs
     }
 
     fn text_run(&self, style: &markdown::Style, heading: u8, len: usize, marked: bool) -> TextRun {
@@ -663,8 +1180,10 @@ impl Editor {
             let local_end = sel.end.min(line_end) - line.start;
             let lh = line.line_height;
             let (Some(p0), Some(p1)) = (
-                line.wrapped.position_for_index(local_start, lh),
-                line.wrapped.position_for_index(local_end, lh),
+                line.wrapped
+                    .position_for_index(line.display_ix(local_start), lh),
+                line.wrapped
+                    .position_for_index(line.display_ix(local_end), lh),
             ) else {
                 continue;
             };
@@ -994,6 +1513,19 @@ impl Element for EditorElement {
                     );
                     window.paint_quad(fill(bar, theme.border));
                 }
+                match &line.live {
+                    Some(LiveLine::Rule) => {
+                        let rule = Bounds::new(
+                            point(line.origin.x, line.origin.y + line.height / 2.),
+                            size(layout.wrap_width, px(1.)),
+                        );
+                        window.paint_quad(fill(rule, theme.border));
+                    }
+                    Some(LiveLine::Grid(row)) => {
+                        paint_grid_row(row, line.origin, line.height, &theme, window, cx)
+                    }
+                    _ => {}
+                }
             }
 
             for quad in selection_quads {
@@ -1023,4 +1555,73 @@ impl Element for EditorElement {
             }
         });
     }
+}
+
+fn paint_grid_row(
+    row: &GridRow,
+    origin: Point<Pixels>,
+    height: Pixels,
+    theme: &Theme,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let width = row.columns.width;
+    let line = |bounds| fill(bounds, theme.border);
+    if row.header {
+        window.paint_quad(fill(
+            Bounds::new(origin, size(width, height)),
+            theme.code_background,
+        ));
+    }
+    window.paint_quad(line(Bounds::new(origin, size(width, px(1.)))));
+    if row.last {
+        window.paint_quad(line(Bounds::new(
+            point(origin.x, origin.y + height - px(1.)),
+            size(width, px(1.)),
+        )));
+    }
+    for &(x, _) in &row.columns.columns {
+        window.paint_quad(line(Bounds::new(
+            point(origin.x + x, origin.y),
+            size(px(1.), height),
+        )));
+    }
+    window.paint_quad(line(Bounds::new(
+        point(origin.x + width - px(1.), origin.y),
+        size(px(1.), height),
+    )));
+    for (cell, &(x, w)) in row.cells.iter().zip(&row.columns.columns) {
+        let at = point(origin.x + x + CELL_PAD_X, origin.y + CELL_PAD_Y);
+        let bounds = Bounds::new(at, size(w - CELL_PAD_X * 2., height));
+        cell.text
+            .paint(at, row.line_height, cell.align, Some(bounds), window, cx)
+            .ok();
+    }
+}
+
+/// Shrink `natural` column widths to fit `wrap_width`, giving the narrow
+/// columns their full width first.
+fn fit_columns(natural: &[Pixels], wrap_width: Pixels) -> Rc<TableColumns> {
+    let mut widths = natural.to_vec();
+    let total: Pixels = natural.iter().copied().fold(px(0.), |a, b| a + b);
+    if total > wrap_width {
+        let mut order: Vec<usize> = (0..natural.len()).collect();
+        order.sort_by(|&a, &b| natural[a].partial_cmp(&natural[b]).unwrap());
+        let mut remaining = wrap_width;
+        for (done, &col) in order.iter().enumerate() {
+            let share = remaining / (order.len() - done) as f32;
+            widths[col] = natural[col].min(share);
+            remaining -= widths[col];
+        }
+    }
+    let mut x = px(0.);
+    let columns = widths
+        .iter()
+        .map(|&w| {
+            let column = (x, w);
+            x += w;
+            column
+        })
+        .collect();
+    Rc::new(TableColumns { columns, width: x })
 }

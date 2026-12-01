@@ -6,9 +6,12 @@
 //! millisecond for typical notes. Incremental (block-level) re-highlighting is
 //! on the roadmap for very large files.
 
+use std::borrow::Cow;
 use std::ops::Range;
 
-use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, LinkType, Options, Parser, Tag, TagEnd};
+
+use crate::table::{Table, TableBuilder};
 
 /// Visual attributes of a run of text. Combined when elements nest
 /// (e.g. bold inside a heading).
@@ -32,7 +35,7 @@ pub struct Style {
 }
 
 impl Style {
-    fn merge(&mut self, other: &Style) {
+    pub(crate) fn merge(&mut self, other: &Style) {
         self.heading = self.heading.max(other.heading);
         self.strong |= other.strong;
         self.emphasis |= other.emphasis;
@@ -63,7 +66,53 @@ fn options() -> Options {
         | Options::ENABLE_FOOTNOTES
 }
 
+/// Block structure the Formatted view needs beyond the spans, collected from
+/// the same parse.
+#[derive(Clone, Debug, Default)]
+pub struct Structure {
+    /// Byte range of each top-level block, in order.
+    pub blocks: Vec<Range<usize>>,
+    /// Start offsets of thematic breaks at any depth, sorted.
+    pub rules: Vec<usize>,
+    /// Offsets inside lines that are pure markup with nothing to show:
+    /// setext underlines and the fences of code blocks that have a body.
+    /// Sorted.
+    pub collapsed: Vec<usize>,
+    pub tables: Vec<Table>,
+    /// Character references pulldown-cmark decodes, sorted.
+    pub entities: Vec<Entity>,
+}
+
+/// A character reference such as `&copy;` and the text it stands for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Entity {
+    pub range: Range<usize>,
+    pub text: String,
+}
+
 pub fn highlight(text: &str) -> Vec<Span> {
+    analyze(text).0
+}
+
+/// Highlight spans plus block structure, from one parse.
+pub fn analyze(text: &str) -> (Vec<Span>, Structure) {
+    let mut structure = Structure::default();
+    let mut table: Option<TableBuilder> = None;
+    let mut depth = 0usize;
+    // Bytes that are syntax unless a content event covers them: `>` in quote
+    // line prefixes (a `>` inside code, HTML or a lazy line is text), and the
+    // backslash of an escape.
+    let mut marks: Vec<usize> = Vec::new();
+    // Ranges of every event except containers, plus list markers and
+    // footnote labels. What lies outside them is container prefixes and
+    // link reference definitions, which pulldown-cmark consumes silently.
+    let mut covered: Vec<Range<usize>> = Vec::new();
+    // Per open link or image: its type and the end of its content so far.
+    let mut links: Vec<(LinkType, usize)> = Vec::new();
+    let mut quote_depth = 0usize;
+    let mut content: Vec<Range<usize>> = Vec::new();
+    // The open fenced block's range and its body so far.
+    let mut fence: Option<(Range<usize>, Range<usize>)> = None;
     let mut layers: Vec<(Range<usize>, Style)> = Vec::new();
     let mut push = |range: Range<usize>, style: Style| {
         if !range.is_empty() && range.end <= text.len() {
@@ -71,9 +120,87 @@ pub fn highlight(text: &str) -> Vec<Span> {
         }
     };
     let bytes = text.as_bytes();
+    let events = Parser::new_ext(text, options()).into_offset_iter();
+    // A document without a defined label has no definitions, not even
+    // duplicate ones, so it needs no `covered`.
+    let defs = events.reference_definitions().iter().next().is_some();
 
-    for (event, range) in Parser::new_ext(text, options()).into_offset_iter() {
+    for (event, range) in events {
+        match &event {
+            Event::End(TagEnd::Link | TagEnd::Image) => {}
+            _ => {
+                if let Some((_, end)) = links.last_mut() {
+                    *end = (*end).max(range.end);
+                }
+            }
+        }
+        match &event {
+            Event::End(_)
+            | Event::Start(
+                Tag::BlockQuote(_) | Tag::List(_) | Tag::Item | Tag::FootnoteDefinition(_),
+            ) => {}
+            _ if defs => match covered.last_mut() {
+                // Events nest and follow source order, so most extend or sit
+                // inside the last range, which keeps `covered` near one
+                // range per block.
+                Some(last) if (last.start..=last.end).contains(&range.start) => {
+                    last.end = last.end.max(range.end)
+                }
+                _ => covered.push(range.clone()),
+            },
+            _ => {}
+        }
+        match &event {
+            Event::Start(_) => {
+                if depth == 0 {
+                    structure.blocks.push(range.clone());
+                }
+                depth += 1;
+            }
+            Event::End(_) => depth = depth.saturating_sub(1),
+            _ if depth == 0 => structure.blocks.push(range.clone()),
+            _ => {}
+        }
+        if let Event::Text(_) | Event::Code(_) | Event::Html(_) | Event::InlineHtml(_) = event {
+            match &event {
+                Event::Code(s) => content.extend(content_lines(text, range.clone(), s, true)),
+                Event::InlineHtml(s) => {
+                    content.extend(content_lines(text, range.clone(), s, false))
+                }
+                Event::Text(s) => {
+                    let source = &text[range.clone()];
+                    if source.len() > 2
+                        && source.starts_with('&')
+                        && source.ends_with(';')
+                        && source != &**s
+                    {
+                        structure.entities.push(Entity {
+                            range: range.clone(),
+                            text: unbreak(s).into_owned(),
+                        });
+                    }
+                    if range.start > 0
+                        && bytes[range.start - 1] == b'\\'
+                        && bytes.get(range.start).is_some_and(u8::is_ascii_punctuation)
+                    {
+                        marks.push(range.start - 1);
+                    }
+                    content.push(range.clone())
+                }
+                _ => content.push(range.clone()),
+            }
+            if let Some((_, body)) = &mut fence {
+                body.end = range.end;
+            }
+        }
+        if let Some(builder) = &mut table
+            && builder.push(&event, range.clone())
+            && let Some(done) = table.take()
+        {
+            structure.tables.push(done.finish());
+        }
         match event {
+            Event::Start(Tag::Table(align)) => table = Some(TableBuilder::new(&align, range)),
             Event::Start(Tag::Heading { level, .. }) => {
                 let lvl = heading_level(level);
                 push(
@@ -84,7 +211,11 @@ pub fn highlight(text: &str) -> Vec<Span> {
                     },
                 );
                 let slice = &text[range.clone()];
-                if slice.trim_start().starts_with('#') {
+                if let Some(nl) = slice.trim_end().rfind('\n') {
+                    // Setext: the underline is syntax.
+                    push(range.start + nl + 1..range.end, syntax());
+                    structure.collapsed.push(range.start + nl + 1);
+                } else {
                     // ATX: mark leading hashes (and following space) as syntax.
                     let lead = slice.len() - slice.trim_start().len();
                     let hashes = slice[lead..].bytes().take_while(|b| *b == b'#').count();
@@ -94,9 +225,6 @@ pub fn highlight(text: &str) -> Vec<Span> {
                         .count();
                     let start = range.start + lead;
                     push(start..start + hashes + spaces, syntax());
-                } else if let Some(nl) = slice.trim_end().rfind('\n') {
-                    // Setext: the underline is syntax.
-                    push(range.start + nl + 1..range.end, syntax());
                 }
             }
             Event::Start(Tag::Strong) => {
@@ -156,22 +284,34 @@ pub fn highlight(text: &str) -> Vec<Span> {
                     },
                 );
                 if let CodeBlockKind::Fenced(_) = kind {
-                    let slice = &text[range.clone()];
-                    let first_nl = slice.find('\n').map(|i| i + 1).unwrap_or(slice.len());
-                    push(range.start..range.start + first_nl, syntax());
-                    let body = slice.trim_end_matches('\n');
-                    if let Some(last_nl) = body.rfind('\n') {
-                        let fence = body[last_nl + 1..].trim_start();
-                        if fence.starts_with("```") || fence.starts_with("~~~") {
-                            push(
-                                range.start + last_nl + 1..range.start + body.len(),
-                                syntax(),
-                            );
+                    let first_nl = text[range.clone()]
+                        .find('\n')
+                        .map_or(range.end, |i| range.start + i + 1);
+                    push(range.start..first_nl, syntax());
+                    fence = Some((range, first_nl..first_nl));
+                }
+            }
+            Event::End(TagEnd::CodeBlock) => {
+                if let Some((range, body)) = fence.take() {
+                    // Whatever follows the last body line is the closing fence
+                    // with its indentation, after any quote markers.
+                    let close = text[body.end..range.end].trim_end_matches('\n');
+                    let closed = close.find(['`', '~']);
+                    if let Some(at) = closed {
+                        let indent = close[..at].trim_end_matches([' ', '\t']).len();
+                        push(body.end + indent..body.end + close.len(), syntax());
+                    }
+                    // An empty block keeps its fences visible so it can be seen
+                    // and clicked.
+                    if !body.is_empty() {
+                        structure.collapsed.push(range.start);
+                        if closed.is_some() {
+                            structure.collapsed.push(body.end);
                         }
                     }
                 }
             }
-            Event::Start(Tag::Link { .. }) | Event::Start(Tag::Image { .. }) => {
+            Event::Start(Tag::Link { link_type, .. } | Tag::Image { link_type, .. }) => {
                 push(
                     range.clone(),
                     Style {
@@ -180,19 +320,56 @@ pub fn highlight(text: &str) -> Vec<Span> {
                     },
                 );
                 let slice = &text[range.clone()];
-                if slice.ends_with(')')
-                    && let Some(mid) = slice.rfind("](")
+                let open = if slice.starts_with('!') { 2 } else { 1 };
+                match link_type {
+                    LinkType::Inline => {
+                        if slice.ends_with(')')
+                            && let Some(mid) = slice.rfind("](")
+                        {
+                            push(range.start..range.start + open, syntax());
+                            push(
+                                range.start + mid..range.end,
+                                Style {
+                                    url: true,
+                                    syntax: true,
+                                    ..Default::default()
+                                },
+                            );
+                        }
+                    }
+                    LinkType::Autolink | LinkType::Email => {
+                        push(range.start..range.start + 1, syntax());
+                        push(range.end - 1..range.end, syntax());
+                    }
+                    _ => {}
+                }
+                links.push((link_type, range.start + open));
+            }
+            Event::End(TagEnd::Link | TagEnd::Image) => {
+                // A reference link shows only its text: the brackets and the
+                // label after it are syntax. pulldown-cmark's range for a
+                // collapsed reference stops before its `[]`.
+                if let Some((kind, text_end)) = links.pop()
+                    && matches!(
+                        kind,
+                        LinkType::Reference
+                            | LinkType::Collapsed
+                            | LinkType::Shortcut
+                            | LinkType::ReferenceUnknown
+                            | LinkType::CollapsedUnknown
+                            | LinkType::ShortcutUnknown
+                    )
                 {
-                    let open = if slice.starts_with('!') { 2 } else { 1 };
+                    let open = if bytes[range.start] == b'!' { 2 } else { 1 };
                     push(range.start..range.start + open, syntax());
-                    push(
-                        range.start + mid..range.end,
-                        Style {
-                            url: true,
-                            syntax: true,
-                            ..Default::default()
-                        },
-                    );
+                    push(text_end..range.end, syntax());
+                    if kind == LinkType::Collapsed
+                        && !text[range.clone()].ends_with("][]")
+                        && text[range.end..].starts_with("[]")
+                    {
+                        push(range.end..range.end + 2, syntax());
+                        covered.push(range.end..range.end + 2);
+                    }
                 }
             }
             Event::Start(Tag::BlockQuote(_)) => {
@@ -203,24 +380,34 @@ pub fn highlight(text: &str) -> Vec<Span> {
                         ..Default::default()
                     },
                 );
-                // Mark every `>` at line starts within the quote.
+                // An enclosing quote already scans every later line from its
+                // start; only this quote's first line can hold new markers.
+                let stop = if quote_depth > 0 {
+                    text[range.clone()]
+                        .find('\n')
+                        .map_or(range.end, |i| range.start + i + 1)
+                } else {
+                    range.end
+                };
+                quote_depth += 1;
                 let mut line_start = range.start;
-                while line_start < range.end {
+                while line_start < stop {
                     let line_end = text[line_start..range.end]
                         .find('\n')
-                        .map(|i| line_start + i)
-                        .unwrap_or(range.end);
-                    let line = &text[line_start..line_end];
-                    let lead = line.len() - line.trim_start().len();
-                    if line[lead..].starts_with('>') {
-                        push(line_start + lead..line_start + lead + 1, syntax());
-                    }
+                        .map_or(range.end, |i| line_start + i);
+                    marks.extend(
+                        quote_prefix_gts(&text[line_start..line_end]).map(|at| line_start + at),
+                    );
                     line_start = line_end + 1;
                 }
             }
+            Event::End(TagEnd::BlockQuote(_)) => quote_depth -= 1,
             Event::Start(Tag::Item) => {
+                // A tab-indented item's range can start at the end of the
+                // previous line, or at the `>` of its quote.
                 let slice = &text[range.clone()];
-                let lead = slice.len() - slice.trim_start_matches([' ', '\t']).len();
+                let lead =
+                    slice.len() - slice.trim_start_matches([' ', '\t', '\r', '\n', '>']).len();
                 let rest = &slice.as_bytes()[lead..];
                 let len = match rest.first() {
                     Some(b'-' | b'*' | b'+') => 1,
@@ -231,6 +418,7 @@ pub fn highlight(text: &str) -> Vec<Span> {
                     _ => 0,
                 };
                 let start = range.start + lead;
+                covered.push(start..start + len);
                 push(
                     start..start + len,
                     Style {
@@ -238,6 +426,16 @@ pub fn highlight(text: &str) -> Vec<Span> {
                         ..Default::default()
                     },
                 );
+            }
+            Event::Start(Tag::FootnoteDefinition(_)) => {
+                let slice = &text[range.clone()];
+                let lead = slice.len() - slice.trim_start().len();
+                if let Some(label) = slice[lead..].find("]:") {
+                    covered.push(range.start + lead..range.start + lead + label + 2);
+                }
+            }
+            Event::HardBreak if bytes.get(range.start) == Some(&b'\\') => {
+                push(range.start..range.start + 1, syntax());
             }
             Event::TaskListMarker(_) => {
                 push(
@@ -248,7 +446,10 @@ pub fn highlight(text: &str) -> Vec<Span> {
                     },
                 );
             }
-            Event::Rule => push(range, syntax()),
+            Event::Rule => {
+                structure.rules.push(range.start);
+                push(range, syntax());
+            }
             Event::Html(_) | Event::InlineHtml(_) => {
                 push(
                     range,
@@ -258,12 +459,237 @@ pub fn highlight(text: &str) -> Vec<Span> {
                     },
                 );
             }
-            Event::End(TagEnd::Paragraph) | Event::Text(_) => {}
             _ => {}
         }
     }
 
-    flatten(bytes.len(), &layers)
+    // A nested quote rescans its first line.
+    marks.sort_unstable();
+    marks.dedup();
+    content.retain(|r| !r.is_empty());
+    content.sort_unstable_by_key(|r| (r.start, r.end));
+    for at in marks {
+        let i = content.partition_point(|r| r.start <= at);
+        if i == 0 || content[i - 1].end <= at {
+            push(at..at + 1, syntax());
+        }
+    }
+
+    if defs {
+        // Top-level block edges split runs, so a run lies in one top-level
+        // block or between them.
+        let edges = structure
+            .blocks
+            .iter()
+            .flat_map(|b| [b.start..b.start, b.end..b.end]);
+        covered.extend(edges);
+        let mut top = Vec::new();
+        for def in definitions(text, covered) {
+            // Line by line, past any container prefix.
+            let mut at = def.start;
+            for line in text[def.clone()].split_inclusive('\n') {
+                let body = line.trim_start_matches(|c: char| c.is_whitespace() || c == '>');
+                let start = at + line.len() - body.len();
+                push(start..start + body.trim_end().len(), syntax());
+                at += line.len();
+            }
+            let blocks = &structure.blocks;
+            let i = blocks.partition_point(|b| b.end <= def.start);
+            if blocks.get(i).is_none_or(|b| b.start >= def.end) {
+                top.push(def);
+            }
+        }
+        if !top.is_empty() {
+            // One merge of two sorted runs, not an insert per definition.
+            structure.blocks.extend(top);
+            structure.blocks.sort_by_key(|b| b.start);
+        }
+    }
+
+    structure.rules.sort_unstable();
+    structure.collapsed.sort_unstable();
+    (flatten(bytes.len(), &layers), structure)
+}
+
+/// `text` with each line-breaking char as a space, so decoded text such as
+/// `&#10;` cannot break the drawn line. Other whitespace (`&nbsp;`,
+/// `&emsp;`) keeps its width and wrapping behavior.
+pub(crate) fn unbreak(text: &str) -> Cow<'_, str> {
+    let breaks = |c: char| matches!(c, '\n' | '\r' | '\u{85}' | '\u{2028}' | '\u{2029}');
+    if text.contains(breaks) {
+        Cow::Owned(text.replace(breaks, " "))
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
+/// Runs of link reference definitions: the stretches between `covered`
+/// ranges holding anything but whitespace and quote markers, from their
+/// first such byte.
+fn definitions(text: &str, mut covered: Vec<Range<usize>>) -> Vec<Range<usize>> {
+    // Event ranges arrive nearly sorted, then the sorted block edges; a
+    // stable sort detects and merges such runs in near-linear time.
+    covered.sort_by_key(|r| r.start);
+    let mut out = Vec::new();
+    let mut at = 0;
+    for r in covered
+        .into_iter()
+        .chain(std::iter::once(text.len()..text.len()))
+    {
+        if r.start > at {
+            let gap = &text[at..r.start];
+            if let Some(first) = gap.find(|c: char| !c.is_whitespace() && c != '>') {
+                let end = gap.trim_end().len();
+                out.push(at + first..at + end);
+            }
+        }
+        at = at.max(r.end);
+    }
+    out
+}
+
+/// Line-relative offsets of every `>` in `line`'s leading run of spaces,
+/// tabs and `>`: the candidate quote markers.
+fn quote_prefix_gts(line: &str) -> impl Iterator<Item = usize> + '_ {
+    line.bytes()
+        .take_while(|b| matches!(b, b' ' | b'\t' | b'>'))
+        .enumerate()
+        .filter(|(_, b)| *b == b'>')
+        .map(|(i, _)| i)
+}
+
+/// The parts of a Code or InlineHtml event's `range` that are content. Both
+/// can span lines, and pulldown-cmark drops each continuation line's
+/// container prefix (quote markers, list indentation) from the event string
+/// `event`. Aligning the source lines against that string recovers how many
+/// bytes it dropped per line, so pulldown's own prefix rule decides, tabs
+/// included.
+fn content_lines(text: &str, range: Range<usize>, event: &str, code: bool) -> Vec<Range<usize>> {
+    let src = &text[range.clone()];
+    // Without a continuation line that starts with a prefix byte, nothing
+    // was dropped.
+    let prefixed = src
+        .as_bytes()
+        .windows(2)
+        .any(|w| matches!(w[0], b'\n' | b'\r') && matches!(w[1], b' ' | b'\t' | b'>'));
+    if !prefixed {
+        return vec![range];
+    }
+    // A code span's string is the text between its backtick runs with each
+    // line-ending byte turned into a space, then one space trimmed from each
+    // end if both ends have one. Inline HTML keeps its line endings.
+    let ticks = if code {
+        src.bytes().take_while(|b| *b == b'`').count()
+    } else {
+        0
+    };
+    let inner = range.start + ticks..range.end - ticks;
+    let bytes = text.as_bytes();
+    let mut lines: Vec<(Range<usize>, &[u8])> = Vec::new();
+    let mut start = inner.start;
+    let mut at = inner.start;
+    while at < inner.end {
+        let eol = match bytes[at] {
+            b'\r' if !code && bytes.get(at + 1) == Some(&b'\n') => 2,
+            b'\r' | b'\n' => 1,
+            _ => {
+                at += 1;
+                continue;
+            }
+        };
+        let sep: &[u8] = if code { b" " } else { &bytes[at..at + eol] };
+        lines.push((start..at, sep));
+        at += eol;
+        start = at;
+    }
+    lines.push((start..inner.end, b""));
+
+    // The untrimmed string is `event` itself or `event` with its two spaces
+    // back, whichever pulldown's trim rule agrees with.
+    let trims = |s: &str| s.starts_with(' ') && s.ends_with(' ') && s.contains(|c| c != ' ');
+    let padded = format!(" {event} ");
+    let mut targets = Vec::new();
+    if !(code && trims(event)) {
+        targets.push(event);
+    }
+    if code && trims(&padded) {
+        targets.push(&padded);
+    }
+    let skips = targets
+        .iter()
+        .find_map(|t| align_prefixes(bytes, &lines, t.as_bytes()));
+    let Some(skips) = skips else {
+        return vec![range];
+    };
+    let mut out = Vec::with_capacity(lines.len());
+    for (j, ((line, _), skip)) in lines.iter().zip(&skips).enumerate() {
+        let from = if j == 0 {
+            range.start
+        } else {
+            line.start + skip
+        };
+        let to = lines.get(j + 1).map_or(range.end, |(next, _)| next.start);
+        out.push(from..to);
+    }
+    out
+}
+
+/// Per line, how many leading prefix bytes (spaces, tabs, `>`) to drop so
+/// that the remaining pieces, each followed by its separator, spell `target`.
+/// The first line keeps all its bytes. Gives up (`None`) when more than
+/// `MAX_STATES` alignments stay possible after a line, which only lines of
+/// nothing but prefix bytes cause, so the work stays linear.
+const MAX_STATES: usize = 8;
+
+fn align_prefixes(
+    bytes: &[u8],
+    lines: &[(Range<usize>, &[u8])],
+    target: &[u8],
+) -> Option<Vec<usize>> {
+    // levels[j]: distinct (position in target after line j, bytes skipped,
+    // index of the state on line j - 1 it extends).
+    let mut levels: Vec<Vec<(usize, usize, usize)>> = Vec::with_capacity(lines.len());
+    for (j, (line, sep)) in lines.iter().enumerate() {
+        let line = &bytes[line.clone()];
+        let most = if j == 0 {
+            0
+        } else {
+            line.iter()
+                .take_while(|b| matches!(b, b' ' | b'\t' | b'>'))
+                .count()
+        };
+        let starts: Vec<usize> = levels
+            .last()
+            .map_or_else(|| vec![0], |prev| prev.iter().map(|s| s.0).collect());
+        let mut next: Vec<(usize, usize, usize)> = Vec::new();
+        for (from, pos) in starts.into_iter().enumerate() {
+            for skip in (0..=most).rev() {
+                let piece = &line[skip..];
+                let end = pos + piece.len() + sep.len();
+                if target.get(pos..pos + piece.len()) == Some(piece)
+                    && target.get(pos + piece.len()..end) == Some(*sep)
+                    && !next.iter().any(|s| s.0 == end)
+                {
+                    if next.len() == MAX_STATES {
+                        return None;
+                    }
+                    next.push((end, skip, from));
+                }
+            }
+        }
+        if next.is_empty() {
+            return None;
+        }
+        levels.push(next);
+    }
+    let mut at = levels.last()?.iter().position(|s| s.0 == target.len())?;
+    let mut skips = vec![0; lines.len()];
+    for (j, level) in levels.iter().enumerate().rev() {
+        let (_, skip, from) = level[at];
+        skips[j] = skip;
+        at = from;
+    }
+    Some(skips)
 }
 
 fn syntax() -> Style {
@@ -469,6 +895,233 @@ mod tests {
         let body = style_at(&spans, 9);
         assert!(body.code_block && !body.syntax);
         assert!(style_at(&spans, 20).syntax);
+    }
+
+    fn syntax_text(text: &str) -> Vec<&str> {
+        highlight(text)
+            .into_iter()
+            .filter(|s| s.style.syntax)
+            .map(|s| &text[s.range])
+            .collect()
+    }
+
+    #[test]
+    fn every_marker_of_a_nested_quote_is_syntax() {
+        let text = "> > nested quote\n> > second nested line\n";
+        assert_eq!(syntax_text(text), [">", ">", ">", ">"]);
+        assert!(highlight(text).iter().all(|s| s.style.quote));
+    }
+
+    #[test]
+    fn quote_markers_inside_a_list_are_syntax() {
+        let text = "- > quoted item\n  > second line\n";
+        assert_eq!(syntax_text(text), [">", ">"]);
+        let text = "> - > deep\n>   > deeper\n";
+        assert_eq!(syntax_text(text), [">", ">", ">", ">"]);
+    }
+
+    #[test]
+    fn lazy_quote_continuation_has_no_marker() {
+        let text = "> first line\nlazy continuation\n";
+        let spans = highlight(text);
+        assert_eq!(syntax_text(text), [">"]);
+        assert!(style_at(&spans, 13).quote && !style_at(&spans, 13).syntax);
+    }
+
+    #[test]
+    fn gt_in_code_indented_inside_a_quote_is_content() {
+        let text = ">     > code\n";
+        assert_eq!(syntax_text(text), [">"]);
+    }
+
+    #[test]
+    fn gt_inside_a_quoted_fence_or_html_block_is_content() {
+        let text = "> ```\n> > x\n> ```\n";
+        assert_eq!(syntax_text(text), [">", "```\n>", "> ```"]);
+        let spans = highlight(text);
+        assert!(!style_at(&spans, 8).syntax && style_at(&spans, 8).code_block);
+        let text = "> ```r\n> >>> 1 + 1\n> ```\n";
+        let spans = highlight(text);
+        assert!((9..12).all(|at| !style_at(&spans, at).syntax));
+        let text = "> <div>\n> > x\n> </div>\n";
+        assert_eq!(syntax_text(text), [">", ">", ">"]);
+        let text = "> > ```\n> > > x\n> > ```\n";
+        assert_eq!(syntax_text(text), [">", ">", "```\n>", ">", ">", "> ```"]);
+        assert!(!style_at(&highlight(text), 12).syntax);
+    }
+
+    #[test]
+    fn gt_on_a_lazy_line_indented_four_columns_is_content() {
+        assert_eq!(syntax_text("> a\n    > b\n"), [">"]);
+        assert_eq!(syntax_text("- > a\n      > b\n"), [">"]);
+        assert_eq!(syntax_text("> a\n   > b\n"), [">", ">"]);
+    }
+
+    fn syntax_gts(text: &str) -> Vec<usize> {
+        let spans = highlight(text);
+        (0..text.len())
+            .filter(|&at| text.as_bytes()[at] == b'>' && style_at(&spans, at).syntax)
+            .collect()
+    }
+
+    #[test]
+    fn quote_prefix_inside_a_multi_line_code_span_or_inline_html_is_syntax() {
+        assert_eq!(syntax_gts("> a `code\n> span` b\n"), [0, 10]);
+        assert_eq!(syntax_gts("> a `code\r\n> span` b\r\n"), [0, 11]);
+        assert_eq!(syntax_gts("> a <span\n> class=\"x\">t</span>\n"), [0, 10]);
+        assert_eq!(syntax_gts("> > a `x\n> > y` z\n"), [0, 2, 9, 11]);
+    }
+
+    #[test]
+    fn continuation_prefix_follows_pulldown_for_tabs_and_lists() {
+        // A tab after `>` leaves columns that still count as indentation.
+        assert_eq!(syntax_gts(">\t> a `x\n>\t> y` z\n"), [0, 2, 9, 11]);
+        assert_eq!(syntax_gts("> \t> a `x\n> \t> y` z\n"), [0, 3, 10, 13]);
+        // Four columns past the list content indent, not past the margin.
+        assert_eq!(syntax_gts("- - > a `x\n    > y` z\n"), [4, 15]);
+        // A lazy line: the inner quote's marker is too far in, so it is text.
+        assert_eq!(syntax_gts("> > a `x\n> \t    > y` z\n"), [0, 2, 9]);
+        // pulldown keeps the prefix inside an inline comment.
+        assert_eq!(syntax_gts("> a <!-- x\n> y --> b\n"), [0]);
+    }
+
+    #[test]
+    fn tab_indented_list_items_have_markers() {
+        let marked = |text: &str| -> Vec<usize> {
+            let spans = highlight(text);
+            (0..text.len())
+                .filter(|&at| style_at(&spans, at).list_marker)
+                .collect()
+        };
+        assert_eq!(marked("- a\n\t- child\n"), [0, 5]);
+        assert_eq!(marked("- a\n\t- [ ] task\n"), [0, 5, 7, 8, 9]);
+        assert_eq!(marked(">\t- a\n"), [2]);
+        assert_eq!(marked("1. a\n\t1) b\n"), [0, 1, 6, 7]);
+    }
+
+    #[test]
+    fn setext_heading_text_may_start_with_a_hash() {
+        let (spans, structure) = analyze("#hashtag\n===\n");
+        assert!(!style_at(&spans, 0).syntax && style_at(&spans, 0).heading == 1);
+        assert!(style_at(&spans, 9).syntax);
+        assert_eq!(structure.collapsed, [9]);
+        let text = "#5 priority\n---\n";
+        assert_eq!(syntax_text(text), ["---\n"]);
+        assert_eq!(style_at(&highlight(text), 0).heading, 2);
+    }
+
+    #[test]
+    fn closing_fence_allows_at_most_three_columns_of_indent() {
+        let (spans, structure) = analyze("```\ncode\n    ```\n");
+        assert_eq!(syntax_text("```\ncode\n    ```\n"), ["```\n"]);
+        assert!(!style_at(&spans, 13).syntax);
+        assert_eq!(structure.collapsed, [0]);
+        assert_eq!(syntax_text("```\ncode\n   ```\n"), ["```\n", "   ```"]);
+        assert_eq!(syntax_text("> ```\n> x\n>     ```\n"), [">", "```\n>", ">"]);
+    }
+
+    #[test]
+    fn closing_fence_must_match_the_opening_one() {
+        let text = "````\ncode\n```\n";
+        assert_eq!(syntax_text(text), ["````\n"]);
+        let text = "~~~\ncode\n```\n";
+        assert_eq!(syntax_text(text), ["~~~\n"]);
+        let text = "```\ncode\n`````  \n";
+        assert_eq!(syntax_text(text), ["```\n", "`````  "]);
+    }
+
+    #[test]
+    fn escape_and_hard_break_backslashes_are_syntax() {
+        assert_eq!(
+            syntax_text("\\*lit\\* 1\\. \\\\ \\a"),
+            ["\\", "\\", "\\", "\\"]
+        );
+        assert_eq!(syntax_text("line\\\nnext"), ["\\"]);
+        assert!(syntax_text("`\\*`").iter().all(|s| *s == "`"));
+    }
+
+    #[test]
+    fn autolink_brackets_are_syntax() {
+        assert_eq!(syntax_text("<https://x.y> <me@x.y>"), ["<", ">", "<", ">"]);
+        assert!(style_at(&highlight("<https://x.y>"), 1).link);
+        assert!(syntax_text("<a:b").is_empty());
+    }
+
+    #[test]
+    fn reference_link_shows_only_its_text() {
+        let defs = "\n\n[d]: /u\n[i]: a.png\n";
+        let refs = |text: &str| -> Vec<String> {
+            let doc = format!("{text}{defs}");
+            let n = text.len();
+            highlight(&doc)
+                .into_iter()
+                .filter(|s| s.style.syntax && s.range.start < n)
+                .map(|s| doc[s.range].to_string())
+                .collect()
+        };
+        assert_eq!(refs("[the text][d]"), ["[", "][d]"]);
+        assert_eq!(refs("[d][]"), ["[", "]", "[]"]);
+        assert_eq!(refs("[d]"), ["[", "]"]);
+        assert_eq!(refs("![alt][i]"), ["![", "][i]"]);
+        assert_eq!(refs("[*a* \\]][d]"), ["[", "*", "*", "\\", "][d]"]);
+        assert!(refs("[unknown]").is_empty());
+        let doc = format!("[the text][d]{defs}");
+        assert!(style_at(&highlight(&doc), 1).link);
+    }
+
+    #[test]
+    fn reference_definitions_are_syntax_and_blocks() {
+        let text = "para\n\n[d]: /u 'title'\n[d]: /dup\n> [q]:\n> /quoted\n";
+        assert_eq!(
+            syntax_text(text),
+            ["[d]: /u 'title'", "[d]: /dup", ">", "[q]:", ">", "/quoted"]
+        );
+        let (_, structure) = analyze(text);
+        let def = text.find("[d]").unwrap();
+        assert!(structure.blocks.iter().any(|b| b.start == def));
+        assert!(structure.blocks.windows(2).all(|w| w[0].end <= w[1].start));
+    }
+
+    #[test]
+    fn footnote_labels_and_list_markers_are_not_definitions() {
+        let text = "x[^1]\n\n[^1]: note\n\n- [d]: /u\n";
+        assert_eq!(syntax_text(text), ["[d]: /u"]);
+    }
+
+    #[test]
+    fn entities_decode_and_stay_content() {
+        let text =
+            "AT&amp;T &copy; &#169; &#xA9; &#10; &#13; &#x2028; &nbsp; &emsp; &bogus; `&amp;`";
+        let (spans, structure) = analyze(text);
+        let found: Vec<(&str, &str)> = structure
+            .entities
+            .iter()
+            .map(|e| (&text[e.range.clone()], e.text.as_str()))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("&amp;", "&"),
+                ("&copy;", "©"),
+                ("&#169;", "©"),
+                ("&#xA9;", "©"),
+                ("&#10;", " "),
+                ("&#13;", " "),
+                ("&#x2028;", " "),
+                ("&nbsp;", "\u{a0}"),
+                ("&emsp;", "\u{2003}"),
+            ]
+        );
+        assert!(!style_at(&spans, 2).syntax);
+    }
+
+    #[test]
+    fn prefix_only_lines_in_a_code_span_stay_fast() {
+        let text = format!("`a\n{}b`", "    >  >  >\n".repeat(3000));
+        let started = std::time::Instant::now();
+        let (spans, _) = analyze(&text);
+        assert!(started.elapsed() < std::time::Duration::from_millis(100));
+        assert!(style_at(&spans, 3).code);
     }
 
     #[test]

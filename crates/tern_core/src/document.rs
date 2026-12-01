@@ -239,15 +239,14 @@ impl Document {
     ) {
         let range = self.buffer.clip_range(range);
         let old_text = self.buffer.replace(range.clone(), text);
-        if old_text == text {
-            self.selection = selection_after;
-            return;
-        }
         let selection_before = self.selection;
         self.selection = Selection {
             anchor: self.buffer.clip(selection_after.anchor),
             head: self.buffer.clip(selection_after.head),
         };
+        if old_text == text {
+            return;
+        }
         self.version += 1;
         self.history.record(
             Edit {
@@ -583,6 +582,10 @@ fn list_marker(line: &str) -> Option<ListMarker> {
 }
 
 #[cfg(test)]
+#[path = "undo_props.rs"]
+mod undo_props;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::history::COALESCE_WINDOW;
@@ -591,6 +594,13 @@ mod tests {
         let mut d = Document::from_text(text);
         d.set_selection(Selection::cursor(cursor));
         d
+    }
+
+    #[test]
+    fn no_op_edit_keeps_the_caret_inside_the_text() {
+        let mut d = Document::new();
+        d.edit(1..1, "", EditKind::Typing, Selection::cursor(1));
+        assert_eq!(d.selection(), Selection::cursor(0));
     }
 
     #[test]
