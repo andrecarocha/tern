@@ -17,10 +17,11 @@ use std::time::Duration;
 use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, Element, ElementId, ElementInputHandler,
     Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable, FontStyle, FontWeight,
-    GlobalElementId, InspectorElementId, IntoElement, LayoutId, MouseButton, MouseDownEvent,
+    GlobalElementId, Hsla, InspectorElementId, IntoElement, LayoutId, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, Render, ScrollWheelEvent, SharedString,
-    StrikethroughStyle, Style, Task, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window,
-    WrappedLine, actions, div, fill, font, point, prelude::*, px, relative, size,
+    StrikethroughStyle, Style, Subscription, Task, TextAlign, TextRun, UTF16Selection,
+    UnderlineStyle, Window, WrappedLine, actions, div, fill, font, point, prelude::*, px, relative,
+    size,
 };
 use tern_core::live::{DisplayLine, LineKind, LinePlan, Live, TableRow, TaskBox};
 use tern_core::markdown::{self, Span, Structure};
@@ -141,6 +142,10 @@ pub struct Editor {
     cursor_visible: bool,
     blink_epoch: usize,
     _blink_task: Option<Task<()>>,
+    /// The editor has focus in the key window. Blinking only runs then, so
+    /// background windows don't redraw.
+    has_keyboard: bool,
+    _focus_subscriptions: [Subscription; 2],
 }
 
 #[derive(Clone)]
@@ -281,10 +286,24 @@ struct EditorLayout {
 impl EventEmitter<EditorEvent> for Editor {}
 
 impl Editor {
-    pub fn new(document: Document, theme: Theme, cx: &mut Context<Self>) -> Self {
-        let mut editor = Self {
+    pub fn new(
+        document: Document,
+        theme: Theme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let focus_handle = cx.focus_handle();
+        let focus_subscriptions = [
+            cx.on_focus_in(&focus_handle, window, |editor, _, cx| {
+                editor.set_has_keyboard(true, cx)
+            }),
+            cx.on_focus_out(&focus_handle, window, |editor, _, _, cx| {
+                editor.set_has_keyboard(false, cx)
+            }),
+        ];
+        Self {
             document,
-            focus_handle: cx.focus_handle(),
+            focus_handle,
             theme,
             highlights: Vec::new(),
             structure: Structure::default(),
@@ -305,9 +324,9 @@ impl Editor {
             cursor_visible: true,
             blink_epoch: 0,
             _blink_task: None,
-        };
-        editor.pause_blink(cx);
-        editor
+            has_keyboard: false,
+            _focus_subscriptions: focus_subscriptions,
+        }
     }
 
     pub fn document(&self) -> &Document {
@@ -383,9 +402,19 @@ impl Editor {
         cx.notify();
     }
 
+    fn set_has_keyboard(&mut self, has_keyboard: bool, cx: &mut Context<Self>) {
+        self.has_keyboard = has_keyboard;
+        self.pause_blink(cx);
+        cx.notify();
+    }
+
     fn pause_blink(&mut self, cx: &mut Context<Self>) {
         self.cursor_visible = true;
         self.blink_epoch += 1;
+        if !self.has_keyboard || !self.document.selection().range().is_empty() {
+            self._blink_task = None;
+            return;
+        }
         let epoch = self.blink_epoch;
         self._blink_task = Some(cx.spawn(async move |this, cx| {
             loop {
@@ -1165,7 +1194,7 @@ impl Editor {
     }
 
     /// Quads for the selection highlight, one per visual row.
-    fn selection_quads(&self, layout: &EditorLayout) -> Vec<PaintQuad> {
+    fn selection_quads(&self, layout: &EditorLayout, color: Hsla) -> Vec<PaintQuad> {
         let sel = self.document.selection().range();
         let mut quads = Vec::new();
         if sel.is_empty() {
@@ -1198,10 +1227,7 @@ impl Editor {
                 };
                 if x1 > x0 {
                     let origin = line.origin + point(x0, lh * row as f32);
-                    quads.push(fill(
-                        Bounds::new(origin, size(x1 - x0, lh)),
-                        self.theme.selection,
-                    ));
+                    quads.push(fill(Bounds::new(origin, size(x1 - x0, lh)), color));
                 }
             }
         }
@@ -1485,9 +1511,16 @@ impl Element for EditorElement {
         let editor = self.editor.read(cx);
         let focus_handle = editor.focus_handle.clone();
         let theme = editor.theme.clone();
-        let selection_quads = editor.selection_quads(layout);
-        let caret = (focus_handle.is_focused(window) && editor.cursor_visible)
-            .then(|| editor.caret_position(editor.document.selection().head))
+        let has_keyboard = window.is_window_active() && focus_handle.is_focused(window);
+        let selection_color = if has_keyboard {
+            theme.selection
+        } else {
+            theme.selection_inactive
+        };
+        let selection_quads = editor.selection_quads(layout, selection_color);
+        let selection = editor.document.selection();
+        let caret = (has_keyboard && editor.cursor_visible && selection.range().is_empty())
+            .then(|| editor.caret_position(selection.head))
             .flatten();
 
         window.handle_input(
@@ -1678,6 +1711,25 @@ mod tests {
             redraws_over_blinks(&editor, 4, cx) >= 4,
             "blinks again once reactivated"
         );
+    }
+
+    #[gpui::test]
+    async fn caret_does_not_blink_over_a_selection(cx: &mut TestAppContext) {
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::new(Document::new(), window, cx));
+        let editor = workspace.read_with(cx, |workspace, _| workspace.editor().clone());
+        cx.update(|window, cx| {
+            window.activate_window();
+            window.focus(&editor.focus_handle(cx));
+            editor.update(cx, |editor, cx| {
+                editor.apply(cx, |doc| {
+                    doc.insert("word");
+                    doc.select_all();
+                })
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(redraws_over_blinks(&editor, 4, cx), 0);
     }
 
     #[gpui::test]

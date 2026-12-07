@@ -18,6 +18,11 @@ pub struct Theme {
     pub quote: Hsla,
     pub cursor: Hsla,
     pub selection: Hsla,
+    /// Selection in a window or editor without the keyboard, like AppKit's
+    /// `unemphasizedSelectedTextBackgroundColor`.
+    pub selection_inactive: Hsla,
+    /// Window title in a window that isn't key.
+    pub title_inactive: Hsla,
     pub hover: Hsla,
 }
 
@@ -70,6 +75,8 @@ impl Theme {
             quote: rgb(0xa1a1a8).into(),
             cursor: rgb(0x6aa9ff).into(),
             selection: gpui::rgba(0x3a6bd455).into(),
+            selection_inactive: gpui::rgba(0xffffff2e).into(),
+            title_inactive: rgb(0x5a5a60).into(),
             hover: gpui::rgba(0xffffff10).into(),
         }
     }
@@ -90,6 +97,8 @@ impl Theme {
             quote: rgb(0x6e6e73).into(),
             cursor: rgb(0x0a66d8).into(),
             selection: gpui::rgba(0x0a66d833).into(),
+            selection_inactive: gpui::rgba(0x00000024).into(),
+            title_inactive: rgb(0xb8b8bc).into(),
             hover: gpui::rgba(0x0000000a).into(),
         }
     }

@@ -43,7 +43,7 @@ pub struct Workspace {
 impl Workspace {
     pub fn new(document: tern_core::Document, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let theme = Theme::for_appearance(window.appearance());
-        let editor = cx.new(|cx| Editor::new(document, theme.clone(), cx));
+        let editor = cx.new(|cx| Editor::new(document, theme.clone(), window, cx));
 
         let subscriptions = vec![
             cx.subscribe_in(&editor, window, |this, _, event, window, cx| match event {
@@ -251,7 +251,8 @@ impl Workspace {
         cx.notify();
     }
 
-    fn render_titlebar(&self, cx: &Context<Self>) -> impl IntoElement {
+    fn render_titlebar(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
+        let key = window.is_window_active();
         let editor = self.editor.read(cx);
         let doc = editor.document();
         let title = if doc.is_dirty() {
@@ -269,7 +270,11 @@ impl Workspace {
             .border_b_1()
             .border_color(self.theme.border)
             .text_size(px(13.))
-            .text_color(self.theme.text_muted)
+            .text_color(if key {
+                self.theme.text_muted
+            } else {
+                self.theme.title_inactive
+            })
             .child(title)
             .child(
                 div()
@@ -279,11 +284,16 @@ impl Workspace {
                     .h_full()
                     .flex()
                     .items_center()
-                    .child(self.render_view_switch(editor.view_mode(), cx)),
+                    .child(self.render_view_switch(editor.view_mode(), key, cx)),
             )
     }
 
-    fn render_view_switch(&self, current: ViewMode, cx: &Context<Self>) -> impl IntoElement {
+    fn render_view_switch(
+        &self,
+        current: ViewMode,
+        key: bool,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
         let theme = &self.theme;
         let segment = |mode: ViewMode, label: &'static str| {
             let active = mode == current;
@@ -296,8 +306,11 @@ impl Workspace {
                 .rounded(px(4.))
                 .text_size(px(12.))
                 .cursor_pointer()
-                .when(active, |el| {
+                .when(active && key, |el| {
                     el.bg(theme.background).text_color(theme.text).shadow_sm()
+                })
+                .when(active && !key, |el| {
+                    el.bg(theme.background).text_color(theme.text_muted)
                 })
                 .when(!active, |el| {
                     el.text_color(theme.text_muted)
@@ -409,7 +422,7 @@ impl Focusable for Workspace {
 }
 
 impl Render for Workspace {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .size_full()
             .flex()
@@ -431,7 +444,7 @@ impl Render for Workspace {
                 };
                 this.set_view_mode(mode, window, cx);
             }))
-            .child(self.render_titlebar(cx))
+            .child(self.render_titlebar(window, cx))
             .child(
                 div()
                     .flex()
