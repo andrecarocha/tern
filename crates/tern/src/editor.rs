@@ -1625,3 +1625,73 @@ fn fit_columns(natural: &[Pixels], wrap_width: Pixels) -> Rc<TableColumns> {
         .collect();
     Rc::new(TableColumns { columns, width: x })
 }
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use gpui::{TestAppContext, VisualTestContext};
+
+    use super::*;
+    use crate::workspace::Workspace;
+
+    fn redraws_over_blinks(
+        editor: &Entity<Editor>,
+        blinks: u32,
+        cx: &mut VisualTestContext,
+    ) -> usize {
+        let count = Rc::new(Cell::new(0));
+        let counter = count.clone();
+        let _observer =
+            cx.update(|_, cx| cx.observe(editor, move |_, _| counter.set(counter.get() + 1)));
+        cx.executor().advance_clock(CURSOR_BLINK * blinks);
+        cx.run_until_parked();
+        count.get()
+    }
+
+    #[gpui::test]
+    async fn caret_blinks_only_while_the_window_has_the_keyboard(cx: &mut TestAppContext) {
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::new(Document::new(), window, cx));
+        let editor = workspace.read_with(cx, |workspace, _| workspace.editor().clone());
+        cx.update(|window, cx| {
+            window.activate_window();
+            window.focus(&editor.focus_handle(cx));
+        });
+        cx.run_until_parked();
+        assert!(
+            redraws_over_blinks(&editor, 4, cx) >= 4,
+            "focused window blinks"
+        );
+
+        cx.deactivate_window();
+        assert_eq!(
+            redraws_over_blinks(&editor, 4, cx),
+            0,
+            "background window stays idle"
+        );
+        assert!(editor.read_with(cx, |editor, _| editor.cursor_visible));
+
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        assert!(
+            redraws_over_blinks(&editor, 4, cx) >= 4,
+            "blinks again once reactivated"
+        );
+    }
+
+    #[gpui::test]
+    async fn caret_stops_blinking_when_the_editor_loses_focus(cx: &mut TestAppContext) {
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::new(Document::new(), window, cx));
+        let editor = workspace.read_with(cx, |workspace, _| workspace.editor().clone());
+        cx.update(|window, cx| {
+            window.activate_window();
+            window.focus(&editor.focus_handle(cx));
+        });
+        cx.run_until_parked();
+        cx.update(|window, _| window.blur());
+        cx.run_until_parked();
+        assert_eq!(redraws_over_blinks(&editor, 4, cx), 0);
+    }
+}
