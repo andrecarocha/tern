@@ -6,7 +6,7 @@ use std::ops::Range;
 use crate::Buffer;
 
 /// Every match of a query in one version of a buffer: sorted, non-empty,
-/// non-overlapping byte ranges on char boundaries.
+/// non-overlapping byte ranges on grapheme boundaries.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Matches {
     ranges: Vec<Range<usize>>,
@@ -14,21 +14,34 @@ pub struct Matches {
 
 impl Matches {
     /// Find `query` in `buffer`, ignoring case. An empty query matches
-    /// nothing. Matches don't overlap: "aa" occurs twice in "aaaa".
+    /// nothing. Matches don't overlap: "aa" occurs twice in "aaaa". A match
+    /// never splits a grapheme, so "e" doesn't match the "e" of "e" plus a
+    /// combining accent.
     pub fn find(buffer: &Buffer, query: &str) -> Self {
         let mut needle = String::with_capacity(query.len());
         for c in query.chars() {
             fold(c, &mut needle);
         }
-        if needle.is_empty() {
+        let Some(first) = needle.chars().next() else {
             return Self::default();
-        }
+        };
         let folded = Folded::new(buffer);
-        let ranges = folded
-            .text
-            .match_indices(needle.as_str())
-            .map(|(at, found)| folded.source(at, false)..folded.source(at + found.len(), true))
-            .collect();
+        let mut ranges: Vec<Range<usize>> = Vec::new();
+        let mut from = 0;
+        while let Some(found) = folded.text[from..].find(needle.as_str()) {
+            let at = from + found;
+            let end = at + needle.len();
+            let range = folded.source(at, false)..folded.source(end, true);
+            let fits = ranges.last().is_none_or(|last| last.end <= range.start)
+                && folded.is_boundary(buffer, at, range.start)
+                && folded.is_boundary(buffer, end, range.end);
+            if fits {
+                ranges.push(range);
+                from = end;
+            } else {
+                from = at + first.len_utf8();
+            }
+        }
         Self { ranges }
     }
 
@@ -139,6 +152,27 @@ impl Folded {
             base += chunk.len();
         }
         Self { text, shifts }
+    }
+
+    /// Whether folded offset `at`, which maps to buffer offset `source`, is a
+    /// grapheme boundary in the buffer. An ASCII byte outside a shift is the
+    /// buffer's own char, and two ASCII chars always have a boundary between
+    /// them unless they are "\r\n", so only the rest asks the buffer.
+    fn is_boundary(&self, buffer: &Buffer, at: usize, source: usize) -> bool {
+        let bytes = self.text.as_bytes();
+        let plain = |ix: usize| bytes.get(ix).is_some_and(u8::is_ascii) && !self.shifted(ix);
+        if at > 0 && plain(at - 1) && plain(at) {
+            return (bytes[at - 1], bytes[at]) != (b'\r', b'\n');
+        }
+        buffer.is_grapheme_boundary(source)
+    }
+
+    /// Whether folded byte `ix` belongs to a char whose fold changed length.
+    fn shifted(&self, ix: usize) -> bool {
+        let next = self
+            .shifts
+            .partition_point(|s| s.folded + s.folded_len <= ix);
+        self.shifts.get(next).is_some_and(|s| s.folded <= ix)
     }
 
     /// Buffer offset for folded offset `at`. Inside a char that folded to

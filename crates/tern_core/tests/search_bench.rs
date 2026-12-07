@@ -42,6 +42,7 @@ fn find_in_ten_megabytes() {
         ("ascii, common word", &ascii, "text"),
         ("ascii, one letter", &ascii, "e"),
         ("accented, common word", &accented, "größe"),
+        ("accented, one letter", &accented, "é"),
     ] {
         let (time, count) = median(buffer, query);
         println!(
