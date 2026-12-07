@@ -1,6 +1,7 @@
 //! Tern — a blazing-fast, native Markdown editor.
 
 mod editor;
+mod mac_quit;
 mod theme;
 mod workspace;
 

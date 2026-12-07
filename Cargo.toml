@@ -20,6 +20,7 @@ unicode-segmentation = "1.12"
 anyhow = "1"
 futures = "0.3"
 url = "2"
+objc2 = "0.6"
 env_logger = { version = "0.11", default-features = false, features = ["auto-color", "humantime"] }
 
 [profile.release]
