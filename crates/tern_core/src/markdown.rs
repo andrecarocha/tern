@@ -802,6 +802,14 @@ pub fn outline(text: &str) -> Vec<OutlineItem> {
     items
 }
 
+/// Index of the heading whose section holds `offset`: the last heading that
+/// starts at or before it. `outline` must be in document order.
+pub fn heading_at(outline: &[OutlineItem], offset: usize) -> Option<usize> {
+    outline
+        .partition_point(|item| item.offset <= offset)
+        .checked_sub(1)
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Stats {
     pub words: usize,
@@ -1138,6 +1146,21 @@ mod tests {
         assert_eq!(items[1].level, 2);
         assert_eq!(items[2].title, "Setext");
         assert_eq!(&text[items[1].offset..items[1].offset + 2], "##");
+    }
+
+    #[test]
+    fn heading_at_finds_the_section_holding_the_offset() {
+        let text = "intro\n\n# One\n\nbody\n\n## Two\n\nend\n";
+        let items = outline(text);
+        let one = text.find("# One").unwrap();
+        let two = text.find("## Two").unwrap();
+        assert_eq!(heading_at(&items, 0), None, "before the first heading");
+        assert_eq!(heading_at(&items, one), Some(0));
+        assert_eq!(heading_at(&items, text.find("body").unwrap()), Some(0));
+        assert_eq!(heading_at(&items, two - 1), Some(0));
+        assert_eq!(heading_at(&items, two), Some(1));
+        assert_eq!(heading_at(&items, text.len()), Some(1));
+        assert_eq!(heading_at(&[], 5), None);
     }
 
     #[test]
