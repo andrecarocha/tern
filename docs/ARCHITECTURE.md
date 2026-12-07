@@ -138,8 +138,14 @@ table cache key.
 ## Threading
 
 Find runs its search on GPUI's background executor, on a clone of the rope
-(cheap, because ropes share their chunks). A search that finishes after the
-document changed is thrown away and run again. Everything else runs on the
-main thread today, and that's fine at current sizes. Highlighting and outline
+(cheap, because ropes share their chunks). While a search runs, the last
+results keep drawing the highlights and the count, so neither flickers as the
+query or the document changes. A search that lands after an edit, before the
+next frame starts a new one, is kept for drawing in the same way. A find step
+only uses results for the current query and document version, and is dropped
+if the user edits, moves the selection or changes focus before they land. A
+newer search drops the older one's task; a scan already running finishes on
+its thread and its result is discarded. Everything else runs on the main
+thread today, and that's fine at current sizes. Highlighting and outline
 building are pure functions of the text, so they can move to the background
 executor once large files make it worthwhile.
