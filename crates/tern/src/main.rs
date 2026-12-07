@@ -613,7 +613,7 @@ mod tests {
         answer("a.md", "Save", cx);
         let (message, _) = cx.pending_prompt().expect("a save-failed alert");
         assert_eq!(message, "The document could not be saved.");
-        cx.simulate_prompt_answer("Ok");
+        cx.simulate_prompt_answer("OK");
         cx.run_until_parked();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(!quit.get(), "quit ran although the save failed");
@@ -659,7 +659,7 @@ mod tests {
         let (message, detail) = cx.pending_prompt().expect("an alert");
         assert_eq!(message, "“latin1.md” couldn’t be opened.");
         assert!(detail.contains("UTF-8"), "{detail}");
-        cx.simulate_prompt_answer("Ok");
+        cx.simulate_prompt_answer("OK");
         std::fs::remove_dir_all(dir).ok();
     }
 
@@ -673,7 +673,7 @@ mod tests {
         assert_eq!(cx.update(|cx| workspaces(cx).count()), 1);
         let (message, _) = cx.pending_prompt().expect("an alert");
         assert_eq!(message, "“new.md” couldn’t be opened.");
-        cx.simulate_prompt_answer("Ok");
+        cx.simulate_prompt_answer("OK");
         std::fs::remove_dir_all(dir).ok();
     }
 
@@ -761,7 +761,7 @@ mod tests {
         assert_eq!(message, "Tern");
         let version = format!("Version {}", env!("CARGO_PKG_VERSION"));
         assert!(detail.contains(&version), "{detail}");
-        cx.simulate_prompt_answer("Ok");
+        cx.simulate_prompt_answer("OK");
         cx.run_until_parked();
         assert!(!cx.has_pending_prompt());
     }
@@ -776,6 +776,22 @@ mod tests {
 
         assert_about_prompt(cx);
         assert_eq!(cx.update(|cx| workspaces(cx).count()), 1);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[gpui::test]
+    fn about_while_about_is_showing_adds_no_second_sheet(cx: &mut TestAppContext) {
+        let (dir, files) = scratch("about-twice", &["a.md"]);
+        cx.update(register_app_actions);
+        let a = open(&files[0], cx);
+        cx.dispatch_action(a.into(), About);
+        cx.dispatch_action(a.into(), About);
+        cx.run_until_parked();
+        assert_about_prompt(cx);
+
+        cx.dispatch_action(a.into(), About);
+        cx.run_until_parked();
+        assert_about_prompt(cx);
         std::fs::remove_dir_all(dir).ok();
     }
 
