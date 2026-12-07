@@ -74,25 +74,15 @@ impl Document {
         })
     }
 
-    /// Atomically write the document to its path (write temp file + rename),
-    /// so a crash mid-save can never truncate the user's file.
+    /// Write the document to its path without changing which file that path
+    /// names: symlinks are followed, hard links stay shared, and the file
+    /// keeps its permissions, ACLs, extended attributes and creation date.
     pub fn save(&mut self) -> io::Result<()> {
         let path = self
             .path
             .clone()
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "document has no path"))?;
-        let dir = path.parent().filter(|p| !p.as_os_str().is_empty());
-        let dir = dir.unwrap_or(Path::new("."));
-        let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("doc");
-        let tmp = dir.join(format!(".{file_name}.tern-tmp"));
-        {
-            let mut file = fs::File::create(&tmp)?;
-            for chunk in self.buffer.rope().chunks() {
-                file.write_all(chunk.as_bytes())?;
-            }
-            file.sync_all()?;
-        }
-        fs::rename(&tmp, &path)?;
+        write_file(&path, &self.buffer)?;
         self.saved_version = self.version;
         Ok(())
     }
@@ -579,6 +569,90 @@ fn list_marker(line: &str) -> Option<ListMarker> {
         }
     }
     None
+}
+
+/// Writes a temp file next to the real target and renames it over the target,
+/// so a crash mid-save can never truncate the user's file. A file with other
+/// hard links is written in place instead, because a rename would detach it.
+fn write_file(path: &Path, buffer: &Buffer) -> io::Result<()> {
+    let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let original = fs::metadata(&target).ok();
+    if original.as_ref().is_some_and(has_other_hard_links) {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&target)?;
+        return write_buffer(&mut file, buffer);
+    }
+
+    let dir = target.parent().filter(|p| !p.as_os_str().is_empty());
+    let dir = dir.unwrap_or(Path::new("."));
+    let file_name = target.file_name().and_then(|n| n.to_str()).unwrap_or("doc");
+    let tmp = dir.join(format!(".{file_name}.tern-tmp"));
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    if let Some(meta) = &original {
+        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+        // Create with the original mode so private text is never readable by others, even briefly.
+        options.mode(meta.permissions().mode() & 0o777);
+    }
+    let mut file = options.open(&tmp)?;
+    if let Some(meta) = &original {
+        // Best effort: some volumes reject these, and that must not block saving the text.
+        #[cfg(target_os = "macos")]
+        copy_macos_metadata(&target, &tmp, &file, meta);
+        file.set_permissions(meta.permissions()).ok();
+    }
+    write_buffer(&mut file, buffer)?;
+    drop(file);
+    fs::rename(&tmp, &target)
+}
+
+fn write_buffer(file: &mut fs::File, buffer: &Buffer) -> io::Result<()> {
+    for chunk in buffer.rope().chunks() {
+        file.write_all(chunk.as_bytes())?;
+    }
+    file.sync_all()
+}
+
+#[cfg(unix)]
+fn has_other_hard_links(meta: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    meta.nlink() > 1
+}
+
+#[cfg(not(unix))]
+fn has_other_hard_links(_meta: &fs::Metadata) -> bool {
+    false
+}
+
+/// Copies ACLs, extended attributes (Finder tags among them) and the creation
+/// date. Not `COPYFILE_METADATA`: it also copies the old mtime.
+#[cfg(target_os = "macos")]
+fn copy_macos_metadata(from: &Path, to: &Path, to_file: &fs::File, meta: &fs::Metadata) {
+    use std::ffi::CString;
+    use std::os::macos::fs::FileTimesExt as _;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    if let (Ok(from), Ok(to)) = (
+        CString::new(from.as_os_str().as_bytes()),
+        CString::new(to.as_os_str().as_bytes()),
+    ) {
+        unsafe {
+            libc::copyfile(
+                from.as_ptr(),
+                to.as_ptr(),
+                std::ptr::null_mut(),
+                libc::COPYFILE_ACL | libc::COPYFILE_XATTR,
+            );
+        }
+    }
+    if let Ok(created) = meta.created() {
+        to_file
+            .set_times(fs::FileTimes::new().set_created(created))
+            .ok();
+    }
 }
 
 #[cfg(test)]
