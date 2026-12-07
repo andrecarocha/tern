@@ -74,6 +74,16 @@ impl Document {
         })
     }
 
+    /// Unsaved text found in a recovery snapshot, bound to `path` but not read
+    /// from it: dirty until saved, and the file is untouched until then.
+    pub(crate) fn recovered(path: Option<PathBuf>, text: &str) -> Self {
+        Self {
+            path,
+            version: 1,
+            ..Self::from_text(text)
+        }
+    }
+
     /// Atomically write the document to its path (write temp file + rename),
     /// so a crash mid-save can never truncate the user's file.
     pub fn save(&mut self) -> io::Result<()> {

@@ -10,8 +10,10 @@ pub mod document;
 pub mod history;
 pub mod live;
 pub mod markdown;
+pub mod recovery;
 pub mod table;
 
 pub use buffer::Buffer;
 pub use document::{Document, Selection};
 pub use history::EditKind;
+pub use recovery::{Draft, Recovered, RecoverySlot, RecoveryStore};
