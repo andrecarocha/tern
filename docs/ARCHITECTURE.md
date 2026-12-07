@@ -9,6 +9,7 @@ those goals.
 ```
 ┌─────────────────────────────── tern (app) ───────────────────────────────┐
 │ main.rs       app startup, menus, keybindings, opening windows           │
+│ mac_quit.rs   save prompt for quits AppKit starts (Dock, logout)         │
 │ workspace.rs  one window: titlebar, outline sidebar, status bar, saving  │
 │ editor.rs     Editor view + EditorElement (layout, paint, input, IME)    │
 │               and the Formatted live preview (hidden markup, tables)     │
@@ -123,15 +124,21 @@ table cache key.
   about), or `Cancel`. A second request while the sheet is up resolves to
   `Cancel` instead of stacking a sheet. ⌘W and the close button close unless
   the outcome is `Cancel`.
-- **Quitting.** ⌘Q runs `settle_unsaved`, which asks each dirty window in turn
-  and records each Don't Save with its version. It then rescans every window,
-  including ones opened meanwhile, and asks again about any dirty document
-  not discarded at its current version. This catches edits made in another
-  window while a sheet was up. The final clean scan and `cx.quit()` run in one
-  update, so no edit can land between them. Any Cancel aborts the whole quit.
-- **Known gap.** GPUI doesn't implement `applicationShouldTerminate:`, so a
-  quit that AppKit starts itself (Dock menu Quit, logging out) skips the
-  prompt.
+- **Quitting.** ⌘Q and every quit that AppKit starts run `settle_unsaved`,
+  which asks each dirty window in turn and records each Don't Save with its
+  version. It then rescans every window, including ones opened meanwhile, and
+  asks again about any dirty document not discarded at its current version.
+  This catches edits made in another window while a sheet was up. The final
+  clean scan and `mac_quit::quit` run in one update, so no edit can land
+  between them. Any Cancel aborts the whole quit.
+- **Quits that AppKit starts.** The Dock menu's Quit, logging out, restarting
+  and quit Apple Events ask the app delegate's `applicationShouldTerminate:`,
+  which GPUI 0.2.2 doesn't implement. `mac_quit.rs` adds it at launch. It
+  answers `NSTerminateLater`, runs the ⌘Q flow, and then replies to AppKit
+  with YES, or with NO after a Cancel. AppKit waits for that reply. After the
+  flow settles, the `terminate:` that `cx.quit()` sends goes straight
+  through, so ⌘Q asks only once. Delete `mac_quit.rs` when GPUI adds the
+  hook.
 
 ## Threading
 

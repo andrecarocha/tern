@@ -43,6 +43,7 @@ fn main() {
     // Finder delivers files as `application:openURLs:`, which has no `App`
     // to work with, so the URLs are queued here and opened from `run`.
     let (url_tx, mut url_rx) = mpsc::unbounded::<Vec<String>>();
+    let mut appkit_quits = mac_quit::install();
     let app = Application::new();
     app.on_open_urls(move |urls| {
         url_tx.unbounded_send(urls).ok();
@@ -58,7 +59,16 @@ fn main() {
         set_menus(cx);
 
         let quitting = Rc::new(Cell::new(false));
-        cx.on_action(move |_: &Quit, cx| quit(quitting.clone(), cx));
+        cx.on_action({
+            let quitting = quitting.clone();
+            move |_: &Quit, cx| quit(quitting.clone(), cx)
+        });
+        cx.spawn(async move |cx| {
+            while appkit_quits.next().await.is_some() {
+                cx.update(|cx| quit(quitting.clone(), cx)).ok();
+            }
+        })
+        .detach();
         cx.on_action(|_: &NewWindow, cx| open_untitled(cx));
         cx.on_action(|_: &Open, cx| prompt_and_open(cx));
 
@@ -115,8 +125,9 @@ fn quit(quitting: Rc<Cell<bool>>, cx: &mut App) {
         return;
     }
     cx.spawn(async move |cx| {
-        if !settle_unsaved(cx, |cx| cx.quit()).await {
+        if !settle_unsaved(cx, mac_quit::quit).await {
             quitting.set(false);
+            mac_quit::cancel();
         }
     })
     .detach();
