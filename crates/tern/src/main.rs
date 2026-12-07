@@ -12,11 +12,11 @@ use std::rc::Rc;
 use futures::StreamExt;
 use futures::channel::mpsc;
 use gpui::{
-    App, Application, AsyncApp, Bounds, Focusable, KeyBinding, Menu, MenuItem, PathPromptOptions,
-    PromptLevel, SystemMenuType, TitlebarOptions, WindowBounds, WindowHandle, WindowId,
-    WindowOptions, actions, point, prelude::*, px, size,
+    App, Application, AsyncApp, Bounds, Focusable, Global, KeyBinding, Menu, MenuItem,
+    PathPromptOptions, PromptLevel, SystemMenuType, TitlebarOptions, WindowBounds, WindowHandle,
+    WindowId, WindowOptions, actions, point, prelude::*, px, size,
 };
-use tern_core::Document;
+use tern_core::{Document, Recovered, RecoverySlot, RecoveryStore};
 
 use crate::editor::*;
 use crate::workspace::{CloseOutcome, Workspace};
@@ -34,6 +34,11 @@ actions!(
         ToggleView
     ]
 );
+
+/// Where windows opened from now on snapshot their unsaved text.
+struct Recovery(RecoveryStore);
+
+impl Global for Recovery {}
 
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
@@ -66,10 +71,17 @@ fn main() {
         while let Ok(urls) = url_rx.try_recv() {
             launch_paths.extend(file_paths_from_urls(&urls));
         }
+        let recovered = recovery_dir()
+            .map(|dir| enable_recovery(dir, cx))
+            .unwrap_or_default();
+        // Before the launch paths, so opening a recovered file activates its
+        // recovered window instead of reading the file into a second one.
+        let titles = reopen(recovered, cx);
         open_paths(launch_paths, cx);
         if workspaces(cx).next().is_none() {
             open_untitled(cx);
         }
+        announce_recovered(&titles, cx);
 
         cx.spawn(async move |cx| {
             while let Some(urls) = url_rx.next().await {
@@ -90,6 +102,59 @@ fn file_paths_from_urls(urls: &[String]) -> Vec<PathBuf> {
         .filter(|url| url.scheme() == "file")
         .filter_map(|url| url.to_file_path().ok())
         .collect()
+}
+
+fn recovery_dir() -> Option<PathBuf> {
+    match std::env::var_os("TERN_RECOVERY_DIR") {
+        Some(dir) if !dir.is_empty() => Some(PathBuf::from(dir)),
+        _ => std::env::var_os("HOME")
+            .filter(|home| !home.is_empty())
+            .map(|home| PathBuf::from(home).join("Library/Application Support/Tern/Recovery")),
+    }
+}
+
+/// Turn on autosave into `dir` for every window opened from now on, and
+/// return what the last session left there.
+fn enable_recovery(dir: PathBuf, cx: &mut App) -> Vec<Recovered> {
+    let store = RecoveryStore::new(dir);
+    let recovered = store.recover().unwrap_or_else(|err| {
+        eprintln!("tern: couldn't read the recovery folder: {err}");
+        Vec::new()
+    });
+    cx.set_global(Recovery(store));
+    recovered
+}
+
+/// Reopen each recovered document as an unsaved window. Returns their titles.
+fn reopen(recovered: Vec<Recovered>, cx: &mut App) -> Vec<String> {
+    recovered
+        .into_iter()
+        .filter_map(|recovered| {
+            let title = recovered.document.title();
+            show_window(recovered.document, Some(recovered.slot), cx)
+                .inspect_err(|err| eprintln!("tern: failed to open window: {err:#}"))
+                .ok()
+                .map(|_| title)
+        })
+        .collect()
+}
+
+/// One alert about what `reopen` brought back; nothing if it was empty.
+fn announce_recovered(titles: &[String], cx: &mut App) {
+    let message = match titles {
+        [] => return,
+        [title] => format!("Tern recovered unsaved changes to “{title}”."),
+        titles => format!(
+            "Tern recovered unsaved changes to {} documents.",
+            titles.len()
+        ),
+    };
+    alert(
+        PromptLevel::Info,
+        &message,
+        "Save to keep them. Files on disk stay as they were until you do.",
+        cx,
+    );
 }
 
 fn workspaces(cx: &App) -> impl Iterator<Item = WindowHandle<Workspace>> {
@@ -122,10 +187,11 @@ fn quit(quitting: Rc<Cell<bool>>, cx: &mut App) {
 }
 
 /// Ask about unsaved documents until every dirty window is either saved or
-/// discarded at its current version, then run `then`. The final check and
-/// `then` share one update, so an edit made while a prompt was up (in any
-/// window, including one opened meanwhile) is asked about instead of lost.
-/// Resolves to `false`, without running `then`, if the user cancelled.
+/// discarded at its current version, then remove the discarded windows'
+/// recovery snapshots and run `then`. The final check and `then` share one
+/// update, so an edit made while a prompt was up (in any window, including
+/// one opened meanwhile) is asked about instead of lost. Resolves to
+/// `false`, without running `then`, if the user cancelled.
 async fn settle_unsaved(cx: &mut AsyncApp, then: impl FnOnce(&mut App)) -> bool {
     let mut discarded: HashMap<WindowId, u64> = HashMap::new();
     let mut then = Some(then);
@@ -140,6 +206,13 @@ async fn settle_unsaved(cx: &mut AsyncApp, then: impl FnOnce(&mut App)) -> bool 
             if unsettled.is_empty()
                 && let Some(then) = then.take()
             {
+                for handle in workspaces(cx) {
+                    if let Ok(workspace) = handle.read(cx)
+                        && let Some(version) = workspace.unsaved_version(cx)
+                    {
+                        workspace.forget_snapshot(version);
+                    }
+                }
                 then(cx);
             }
             unsettled
@@ -204,6 +277,12 @@ fn open_paths(paths: impl IntoIterator<Item = PathBuf>, cx: &mut App) {
                 .join("\n"),
         ),
     };
+    alert(PromptLevel::Critical, &message, &detail, cx);
+}
+
+/// Show an alert on the active window. An alert needs a window, so an
+/// untitled one opens if none exists.
+fn alert(level: PromptLevel, message: &str, detail: &str, cx: &mut App) {
     if workspaces(cx).next().is_none() {
         open_untitled(cx);
     }
@@ -216,7 +295,7 @@ fn open_paths(paths: impl IntoIterator<Item = PathBuf>, cx: &mut App) {
         return;
     };
     host.update(cx, |_, window, cx| {
-        let answer = window.prompt(PromptLevel::Critical, &message, Some(&detail), &["OK"], cx);
+        let answer = window.prompt(level, message, Some(detail), &["OK"], cx);
         cx.spawn(async move |_, _| answer.await.ok()).detach();
     })
     .ok();
@@ -239,7 +318,19 @@ fn open_window(path: Option<PathBuf>, cx: &mut App) -> anyhow::Result<()> {
         }
         None => Document::new(),
     };
+    let recovery = cx
+        .try_global::<Recovery>()
+        .map(|recovery| recovery.0.slot());
+    show_window(document, recovery, cx)?;
+    Ok(())
+}
 
+/// Show `document` in a new window. Does no file I/O.
+fn show_window(
+    document: Document,
+    recovery: Option<RecoverySlot>,
+    cx: &mut App,
+) -> anyhow::Result<WindowHandle<Workspace>> {
     let bounds = Bounds::centered(None, size(px(1100.), px(780.)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -253,13 +344,13 @@ fn open_window(path: Option<PathBuf>, cx: &mut App) -> anyhow::Result<()> {
         ..Default::default()
     };
 
-    cx.open_window(options, |window, cx| {
-        let workspace = cx.new(|cx| Workspace::new(document, window, cx));
+    let handle = cx.open_window(options, |window, cx| {
+        let workspace = cx.new(|cx| Workspace::new(document, recovery, window, cx));
         let focus = workspace.read(cx).editor().focus_handle(cx);
         window.focus(&focus);
         workspace
     })?;
-    Ok(())
+    Ok(handle)
 }
 
 fn prompt_and_open(cx: &mut App) {
@@ -410,7 +501,9 @@ fn set_menus(cx: &mut App) {
 
 #[cfg(test)]
 mod tests {
-    use gpui::{Task, TestAppContext};
+    use std::time::Duration;
+
+    use gpui::{EntityInputHandler, Task, TestAppContext};
 
     use super::*;
 
@@ -437,14 +530,50 @@ mod tests {
         })
     }
 
+    /// Types through the editor's input handler so `Changed` fires, as it does
+    /// for the keyboard.
     fn type_text(handle: WindowHandle<Workspace>, text: &str, cx: &mut TestAppContext) {
         handle
-            .update(cx, |workspace, _, cx| {
-                workspace
-                    .editor()
-                    .update(cx, |editor, _| editor.document_mut().insert(text))
+            .update(cx, |workspace, window, cx| {
+                workspace.editor().update(cx, |editor, cx| {
+                    editor.replace_text_in_range(None, text, window, cx)
+                })
             })
             .unwrap();
+    }
+
+    fn leave_snapshot(dir: &Path, path: Option<&Path>, typed: &str) {
+        let mut document = path.map_or_else(Document::new, |path| Document::open(path).unwrap());
+        document.insert(typed);
+        let draft = RecoveryStore::new(dir).slot().capture(&document).unwrap();
+        assert!(draft.write().unwrap());
+    }
+
+    fn snapshots(dir: &Path) -> Vec<String> {
+        let mut texts: Vec<String> = RecoveryStore::new(dir)
+            .recover()
+            .unwrap()
+            .into_iter()
+            .map(|recovered| recovered.document.text())
+            .collect();
+        texts.sort();
+        texts
+    }
+
+    /// (path, text, unsaved) for every open window.
+    fn shown(cx: &mut TestAppContext) -> Vec<(Option<PathBuf>, String, bool)> {
+        let mut shown: Vec<_> = cx.update(|cx| {
+            workspaces(cx)
+                .map(|handle| {
+                    let workspace = handle.read(cx).unwrap();
+                    let document = workspace.editor().read(cx).document();
+                    let path = document.path().map(Path::to_path_buf);
+                    (path, document.text(), document.is_dirty())
+                })
+                .collect()
+        });
+        shown.sort();
+        shown
     }
 
     /// Start a quit whose final step records that it ran.
@@ -573,6 +702,142 @@ mod tests {
         answer("b.md", "Cancel", cx);
         assert!(!task.await);
         assert!(!quit.get());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[gpui::test]
+    async fn quit_after_dont_save_leaves_no_snapshot(cx: &mut TestAppContext) {
+        let (dir, files) = scratch("quit-recovery", &["a.md"]);
+        let recovery = dir.join("recovery");
+        cx.update(|cx| enable_recovery(recovery.clone(), cx));
+        let a = open(&files[0], cx);
+        type_text(a, "x", cx);
+        cx.executor().advance_clock(Duration::from_secs(2));
+        assert_eq!(snapshots(&recovery), ["x"]);
+        let (task, quit) = start_quit(cx);
+
+        answer("a.md", "Don’t Save", cx);
+        assert!(task.await);
+        assert!(quit.get());
+        cx.update(|cx| cx.shutdown());
+        assert!(snapshots(&recovery).is_empty());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[gpui::test]
+    async fn a_cancelled_quit_keeps_the_snapshot_of_a_window_answered_dont_save(
+        cx: &mut TestAppContext,
+    ) {
+        let (dir, files) = scratch("quit-cancel-recovery", &["a.md", "b.md"]);
+        let recovery = dir.join("recovery");
+        cx.update(|cx| enable_recovery(recovery.clone(), cx));
+        let a = open(&files[0], cx);
+        let b = open(&files[1], cx);
+        type_text(a, "a", cx);
+        type_text(b, "b", cx);
+        cx.executor().advance_clock(Duration::from_secs(2));
+        assert_eq!(snapshots(&recovery), ["a", "b"]);
+        let (task, quit) = start_quit(cx);
+
+        answer("a.md", "Don’t Save", cx);
+        answer("b.md", "Cancel", cx);
+        assert!(!task.await);
+        assert!(!quit.get());
+        assert_eq!(snapshots(&recovery), ["a", "b"], "after the cancelled quit");
+        cx.update(|cx| cx.shutdown());
+        assert_eq!(snapshots(&recovery), ["a", "b"], "after the quit flush");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[gpui::test]
+    async fn restore_opens_each_snapshot_unsaved_and_save_removes_it(cx: &mut TestAppContext) {
+        let (dir, files) = scratch("restore", &["a.md", "b.md"]);
+        std::fs::write(&files[0], "disk a").unwrap();
+        std::fs::write(&files[1], "disk b").unwrap();
+        let recovery = dir.join("recovery");
+        leave_snapshot(&recovery, Some(&files[0]), "typed a, ");
+        leave_snapshot(&recovery, Some(&files[1]), "typed b, ");
+
+        cx.update(|cx| {
+            let recovered = enable_recovery(recovery.clone(), cx);
+            let titles = reopen(recovered, cx);
+            announce_recovered(&titles, cx);
+        });
+        cx.run_until_parked();
+        let (message, detail) = cx.pending_prompt().expect("a recovery alert");
+        assert_eq!(message, "Tern recovered unsaved changes to 2 documents.");
+        assert_eq!(
+            detail,
+            "Save to keep them. Files on disk stay as they were until you do."
+        );
+        cx.simulate_prompt_answer("Ok");
+        assert_eq!(
+            shown(cx),
+            [
+                (Some(files[0].clone()), "typed a, disk a".to_owned(), true),
+                (Some(files[1].clone()), "typed b, disk b".to_owned(), true),
+            ]
+        );
+        assert_eq!(std::fs::read_to_string(&files[0]).unwrap(), "disk a");
+        assert_eq!(std::fs::read_to_string(&files[1]).unwrap(), "disk b");
+
+        let a = cx.update(|cx| window_for_path(&files[0], cx)).unwrap();
+        let outcome = a
+            .update(cx, |workspace, window, cx| {
+                workspace.confirm_close(window, cx)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        answer("a.md", "Save", cx);
+        assert_eq!(outcome.await, CloseOutcome::NothingToLose);
+        assert_eq!(
+            std::fs::read_to_string(&files[0]).unwrap(),
+            "typed a, disk a"
+        );
+        assert_eq!(snapshots(&recovery), ["typed b, disk b"]);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[gpui::test]
+    fn restore_alert_names_a_single_document(cx: &mut TestAppContext) {
+        let (dir, _) = scratch("restore-one", &[]);
+        let recovery = dir.join("recovery");
+        leave_snapshot(&recovery, None, "draft");
+
+        cx.update(|cx| {
+            let recovered = enable_recovery(recovery.clone(), cx);
+            let titles = reopen(recovered, cx);
+            announce_recovered(&titles, cx);
+        });
+        cx.run_until_parked();
+        let (message, _) = cx.pending_prompt().expect("a recovery alert");
+        assert_eq!(message, "Tern recovered unsaved changes to “Untitled”.");
+        cx.simulate_prompt_answer("Ok");
+        assert_eq!(shown(cx), [(None, "draft".to_owned(), true)]);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[gpui::test]
+    fn opening_a_recovered_file_activates_its_recovered_window(cx: &mut TestAppContext) {
+        let (dir, files) = scratch("restore-reopen", &["a.md"]);
+        let recovery = dir.join("recovery");
+        leave_snapshot(&recovery, Some(&files[0]), "typed");
+
+        cx.update(|cx| {
+            let recovered = enable_recovery(recovery.clone(), cx);
+            let titles = reopen(recovered, cx);
+            open_paths([files[0].clone()], cx);
+            announce_recovered(&titles, cx);
+        });
+        cx.run_until_parked();
+        let (message, _) = cx.pending_prompt().expect("a recovery alert");
+        assert_eq!(message, "Tern recovered unsaved changes to “a.md”.");
+        cx.simulate_prompt_answer("Ok");
+        assert_eq!(
+            shown(cx),
+            [(Some(files[0].clone()), "typed".to_owned(), true)]
+        );
+        assert_eq!(std::fs::read_to_string(&files[0]).unwrap(), "");
         std::fs::remove_dir_all(dir).ok();
     }
 
