@@ -10,6 +10,8 @@ Tern writes each window's unsaved text to a recovery folder about 2 seconds afte
 - At launch, one unsaved window per snapshot, then one alert: "Tern recovered unsaved changes to “doc.md”." or "… to N documents."
 - Opening a recovered file (Finder or the command line) activates its recovered window instead of opening a second one.
 - ⌘S, Save As, Don't Save, and closing the window remove that window's snapshot. ⌘Q with Don't Save leaves the folder empty.
+- If the file changed or was deleted after the snapshot, the window opens unbound as "doc.md (recovered)". The alert says the file changed, and ⌘S opens a save panel in the file's folder instead of writing over it.
+- A second Tern started on the same folder while the first runs restores nothing of the first one's, and leaves its snapshots and temp files alone. Once the first one is gone, the next launch restores them.
 
 ## How to get to it (user POV)
 
@@ -44,4 +46,6 @@ osascript -l JavaScript -e "ObjC.import('AppKit'); \$.NSRunningApplication.runni
 - `$D stop` sends SIGTERM, which also skips the quit handlers, so unsaved edits stay in `$RUN/recovery`. `launch` clears that folder; `relaunch` keeps it.
 - The alert shows after the launch paths open, on the frontmost window. `winid` lists it as a narrow window (410×304 on macOS 26).
 - A restored window reuses its snapshot file and isn't rewritten until the next edit, so the file's mtime stays at the crashed session's last write.
-- Two Tern processes on one recovery folder aren't handled: the second launch would reopen the first's live snapshots. `tern-drive` gives each run its own folder.
+- Besides the snapshots, the folder holds one hidden `.<session>.lock` per running Tern (and leftovers of crashed ones until the next launch). `ls -la` shows them.
+- To drive the changed-file case, edit `$RUN/doc.md` from the shell between `crash` and `relaunch`.
+- For the two-process case, start a second release binary yourself with the same `TERN_RECOVERY_DIR`, record its PID, and stop only that PID.

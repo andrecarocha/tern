@@ -56,7 +56,7 @@ All coordinates are **points relative to the window's top-left corner**, which i
 | `$D text` | Prints `$RUN/doc.md`. Press `$D key s cmd` first, so it shows what Tern saved. |
 | `$D crash` | Kills the recorded PID with SIGKILL, so no quit handler runs, as in a crash or force quit. |
 | `$D relaunch` | Starts Tern again on the existing `$RUN/doc.md` and recovery folder, without copying the file. |
-| `$D snapshots` | Lists the recovery folder: one `<id>.tern-recovery` file per unsaved document. |
+| `$D snapshots` | Lists the recovery folder: one `<session>.<n>.tern-recovery` file per unsaved document, plus each session's hidden `.lock`. |
 
 Stable landmarks (window points, default size, outline visible):
 

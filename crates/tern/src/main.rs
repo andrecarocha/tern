@@ -76,12 +76,12 @@ fn main() {
             .unwrap_or_default();
         // Before the launch paths, so opening a recovered file activates its
         // recovered window instead of reading the file into a second one.
-        let titles = reopen(recovered, cx);
+        let reopened = reopen(recovered, cx);
         open_paths(launch_paths, cx);
         if workspaces(cx).next().is_none() {
             open_untitled(cx);
         }
-        announce_recovered(&titles, cx);
+        announce_recovered(&reopened, cx);
 
         cx.spawn(async move |cx| {
             while let Some(urls) = url_rx.next().await {
@@ -118,43 +118,67 @@ fn recovery_dir() -> Option<PathBuf> {
 fn enable_recovery(dir: PathBuf, cx: &mut App) -> Vec<Recovered> {
     let store = RecoveryStore::new(dir);
     let recovered = store.recover().unwrap_or_else(|err| {
-        eprintln!("tern: couldn't read the recovery folder: {err}");
+        log::error!("couldn't read the recovery folder: {err}");
         Vec::new()
     });
     cx.set_global(Recovery(store));
     recovered
 }
 
-/// Reopen each recovered document as an unsaved window. Returns their titles.
-fn reopen(recovered: Vec<Recovered>, cx: &mut App) -> Vec<String> {
+/// A window `reopen` showed: the name of its file (or Untitled), and whether
+/// that file changed since, so the window holds an unbound copy.
+struct Reopened {
+    name: String,
+    copy: bool,
+}
+
+/// Reopen each recovered document as an unsaved window.
+fn reopen(recovered: Vec<Recovered>, cx: &mut App) -> Vec<Reopened> {
     recovered
         .into_iter()
-        .filter_map(|recovered| {
-            let title = recovered.document.title();
-            show_window(recovered.document, Some(recovered.slot), cx)
+        .filter_map(|Recovered { document, slot }| {
+            let file = document.path().or(document.recovered_from());
+            let reopened = Reopened {
+                name: file
+                    .and_then(Path::file_name)
+                    .map_or_else(|| "Untitled".into(), |n| n.to_string_lossy().into_owned()),
+                copy: document.recovered_from().is_some(),
+            };
+            show_window(document, Some(slot), cx)
                 .inspect_err(|err| eprintln!("tern: failed to open window: {err:#}"))
                 .ok()
-                .map(|_| title)
+                .map(|_| reopened)
         })
         .collect()
 }
 
 /// One alert about what `reopen` brought back; nothing if it was empty.
-fn announce_recovered(titles: &[String], cx: &mut App) {
-    let message = match titles {
+fn announce_recovered(reopened: &[Reopened], cx: &mut App) {
+    let message = match reopened {
         [] => return,
-        [title] => format!("Tern recovered unsaved changes to “{title}”."),
-        titles => format!(
-            "Tern recovered unsaved changes to {} documents.",
-            titles.len()
-        ),
+        [one] => format!("Tern recovered unsaved changes to “{}”.", one.name),
+        all => format!("Tern recovered unsaved changes to {} documents.", all.len()),
     };
-    alert(
-        PromptLevel::Info,
-        &message,
-        "Save to keep them. Files on disk stay as they were until you do.",
-        cx,
-    );
+    let mut detail = "Save to keep them. Files on disk stay as they were until you do.".to_owned();
+    let copies: Vec<&str> = reopened
+        .iter()
+        .filter(|r| r.copy)
+        .map(|r| r.name.as_str())
+        .collect();
+    match copies.as_slice() {
+        [] => {}
+        [name] => {
+            detail += &format!(
+                " “{name}” changed on disk after these changes were made, so they open as \
+                 “{name} (recovered)”, and saving them asks for a new name."
+            )
+        }
+        _ => {
+            detail += " Files that changed on disk after the changes were made open as \
+                       “(recovered)” copies, and saving a copy asks for a new name."
+        }
+    }
+    alert(PromptLevel::Info, &message, &detail, cx);
 }
 
 fn workspaces(cx: &App) -> impl Iterator<Item = WindowHandle<Workspace>> {
@@ -549,16 +573,7 @@ mod tests {
         assert!(draft.write().unwrap());
     }
 
-    fn snapshots(dir: &Path) -> Vec<String> {
-        let mut texts: Vec<String> = RecoveryStore::new(dir)
-            .recover()
-            .unwrap()
-            .into_iter()
-            .map(|recovered| recovered.document.text())
-            .collect();
-        texts.sort();
-        texts
-    }
+    use tern_core::recovery::snapshot_texts as snapshots;
 
     /// (path, text, unsaved) for every open window.
     fn shown(cx: &mut TestAppContext) -> Vec<(Option<PathBuf>, String, bool)> {
@@ -817,7 +832,7 @@ mod tests {
         let (message, detail) = cx.pending_prompt().expect("a recovery alert");
         assert_eq!(message, "Tern recovered unsaved changes to “a.md”.");
         assert!(
-            detail.contains("“a.md” changed on disk since"),
+            detail.contains("“a.md” changed on disk after these changes were made"),
             "names the changed file: {detail}"
         );
         cx.simulate_prompt_answer("Ok");

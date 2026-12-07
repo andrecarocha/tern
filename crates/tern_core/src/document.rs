@@ -48,6 +48,10 @@ pub struct Document {
     selection: Selection,
     history: History,
     path: Option<PathBuf>,
+    /// For a recovered document whose file changed or vanished after the
+    /// snapshot: that file. It names the window and seeds Save As, but saving
+    /// never writes it.
+    recovered_from: Option<PathBuf>,
     /// Incremented on every content change; lets views cache derived data.
     version: u64,
     saved_version: u64,
@@ -74,11 +78,17 @@ impl Document {
         })
     }
 
-    /// Unsaved text found in a recovery snapshot, bound to `path` but not read
-    /// from it: dirty until saved, and the file is untouched until then.
-    pub(crate) fn recovered(path: Option<PathBuf>, text: &str) -> Self {
+    /// Unsaved text found in a recovery snapshot, bound to `path` (or an
+    /// unbound copy of `recovered_from`) but not read from it: dirty until
+    /// saved, and the file is untouched until then.
+    pub(crate) fn recovered(
+        path: Option<PathBuf>,
+        recovered_from: Option<PathBuf>,
+        text: &str,
+    ) -> Self {
         Self {
             path,
+            recovered_from,
             version: 1,
             ..Self::from_text(text)
         }
@@ -109,6 +119,7 @@ impl Document {
 
     pub fn save_as(&mut self, path: impl Into<PathBuf>) -> io::Result<()> {
         self.path = Some(path.into());
+        self.recovered_from = None;
         self.save()
     }
 
@@ -130,6 +141,10 @@ impl Document {
         self.path.as_deref()
     }
 
+    pub fn recovered_from(&self) -> Option<&Path> {
+        self.recovered_from.as_deref()
+    }
+
     pub fn version(&self) -> u64 {
         self.version
     }
@@ -139,11 +154,13 @@ impl Document {
     }
 
     pub fn title(&self) -> String {
-        self.path
-            .as_ref()
-            .and_then(|p| p.file_name())
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "Untitled".into())
+        let name = |path: &Path| path.file_name().map(|n| n.to_string_lossy().into_owned());
+        match (self.path(), self.recovered_from()) {
+            (Some(path), _) => name(path),
+            (None, Some(from)) => name(from).map(|name| format!("{name} (recovered)")),
+            (None, None) => None,
+        }
+        .unwrap_or_else(|| "Untitled".into())
     }
 
     /// (line, column) of the cursor, both 0-based; column counts chars.

@@ -16,7 +16,9 @@ gpui.workspace = true
 anyhow.workspace = true
 env_logger.workspace = true
 futures.workspace = true
+log.workspace = true
 url.workspace = true
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
+tern_core = { workspace = true, features = ["test-support"] }

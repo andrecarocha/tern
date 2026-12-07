@@ -5,8 +5,14 @@
 //! document's floor: the highest version written or discarded. A write lands
 //! only above the floor, so late, duplicate and reordered background writes
 //! can never bring back text the user saved or chose not to keep.
+//!
+//! Each running Tern is a session. Every file it writes is named
+//! `<session>.…`, and it holds an exclusive lock on `.<session>.lock` until it
+//! exits or dies. Recovery takes only the files of sessions whose lock is
+//! free, so a second Tern on the same folder never takes the first one's work.
 
-use std::fs;
+use std::collections::HashMap;
+use std::fs::{self, File};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -20,14 +26,14 @@ use crate::Document;
 const MAGIC: &[u8] = b"tern-recovery 1\n";
 const SUFFIX: &str = ".tern-recovery";
 const TEMP_SUFFIX: &str = ".tern-recovery.tmp";
+const LOCK_SUFFIX: &str = ".lock";
 
 static NONCE: AtomicU64 = AtomicU64::new(0);
 
 /// Every file it writes is `dir.join(<generated name>)`; the user's path is
 /// only data inside a file.
 pub struct RecoveryStore {
-    dir: Arc<Path>,
-    session: String,
+    session: Arc<Session>,
     next: AtomicU64,
 }
 
@@ -37,81 +43,208 @@ impl RecoveryStore {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |since| since.as_nanos());
         Self {
-            dir: dir.into().into(),
-            session: format!("{nanos:x}-{:x}", std::process::id()),
+            session: Arc::new(Session {
+                dir: dir.into(),
+                id: format!("{nanos:x}-{:x}", std::process::id()),
+                lock: Mutex::new(None),
+            }),
             next: AtomicU64::new(0),
         }
     }
 
     /// A slot with a fresh snapshot file, unique across processes and launches.
     pub fn slot(&self) -> RecoverySlot {
-        let n = self.next.fetch_add(1, Ordering::Relaxed);
-        RecoverySlot::new(self.dir.clone(), format!("{}-{n:x}", self.session), 0)
+        self.slot_at(0)
     }
 
-    /// Every valid snapshot as a dirty document bound to its original path (or
-    /// Untitled), oldest first. Each keeps its file through `slot`, so a second
-    /// crash before the next edit still has it. Invalid files are skipped and
-    /// left on disk, since a newer Tern may own them. Leftover temp files are
-    /// deleted. Never opens the user's files.
+    fn slot_at(&self, floor: u64) -> RecoverySlot {
+        let n = self.next.fetch_add(1, Ordering::Relaxed);
+        let id = format!("{}.{n:x}", self.session.id);
+        RecoverySlot::new(self.session.clone(), id, floor)
+    }
+
+    /// Every valid snapshot left by a Tern that is no longer running, as a
+    /// dirty document, oldest first. Each is moved into this session and keeps
+    /// its file through `slot`, so a second crash before the next edit still
+    /// has it. A document is bound to its file only if the file looks as it
+    /// did when the snapshot was taken; otherwise it comes back as an unbound
+    /// copy that saving never writes over the file. Invalid files are skipped
+    /// and left on disk, since a newer Tern may own them. Leftover temp files
+    /// are deleted. Never opens the user's files.
     pub fn recover(&self) -> io::Result<Vec<Recovered>> {
-        let entries = match fs::read_dir(&self.dir) {
+        let dir = &self.session.dir;
+        let entries = match fs::read_dir(dir) {
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
             entries => entries?,
         };
+        let mut live = HashMap::new();
         let mut found = Vec::new();
+        let mut leftovers = Vec::new();
         for entry in entries.flatten() {
             let Ok(name) = entry.file_name().into_string() else {
                 continue;
             };
+            let session = session_of(&name);
+            if session == self.session.id
+                || *live
+                    .entry(session.to_owned())
+                    .or_insert_with(|| is_live(dir, session))
+            {
+                continue;
+            }
             if name.starts_with('.') {
-                if name.ends_with(TEMP_SUFFIX) {
-                    fs::remove_file(entry.path()).ok();
+                if name.ends_with(TEMP_SUFFIX) || name.ends_with(LOCK_SUFFIX) {
+                    leftovers.push(entry.path());
                 }
                 continue;
             }
-            let Some(id) = name.strip_suffix(SUFFIX) else {
+            if !name.ends_with(SUFFIX) {
                 continue;
-            };
-            let Some((path, text)) = fs::read(entry.path()).ok().and_then(|bytes| decode(&bytes))
+            }
+            let Some(snapshot) = fs::read(entry.path()).ok().and_then(|bytes| decode(&bytes))
             else {
                 continue;
             };
             let modified = entry.metadata().and_then(|meta| meta.modified()).ok();
-            found.push((modified, id.to_owned(), path, text));
+            found.push((modified, name, snapshot));
         }
         found.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
-        Ok(found
-            .into_iter()
-            .map(|(_, id, path, text)| {
-                let document = Document::recovered(path, &text);
-                let slot = RecoverySlot::new(self.dir.clone(), id, document.version());
-                Recovered { document, slot }
-            })
-            .collect())
+
+        let mut recovered = Vec::new();
+        for (_, name, snapshot) in found {
+            self.session.claim()?;
+            let document = snapshot.into_document();
+            let slot = self.slot_at(document.version());
+            match fs::rename(dir.join(name), slot.file()) {
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                moved => moved?,
+            }
+            recovered.push(Recovered { document, slot });
+        }
+        for leftover in leftovers {
+            fs::remove_file(leftover).ok();
+        }
+        Ok(recovered)
     }
+}
+
+/// One running Tern's claim on the files named after it.
+#[derive(Debug)]
+struct Session {
+    dir: PathBuf,
+    id: String,
+    /// The locked `.<id>.lock`, from the first file this session writes.
+    lock: Mutex<Option<File>>,
+}
+
+impl Session {
+    /// Lock this session before it writes anything, so another Tern never
+    /// sees its files without a held lock. The lock file is locked under a
+    /// staging name and then renamed, so it is never visible unlocked.
+    fn claim(&self) -> io::Result<()> {
+        let mut lock = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
+        if lock.is_some() {
+            return Ok(());
+        }
+        create_private_dir(&self.dir)?;
+        let staged = self.dir.join(format!(".{}{LOCK_SUFFIX}.new", self.id));
+        let file = private_file()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&staged)?;
+        if !try_lock(&file)? {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "another process holds this recovery session",
+            ));
+        }
+        fs::rename(&staged, lock_file(&self.dir, &self.id))?;
+        *lock = Some(file);
+        Ok(())
+    }
+}
+
+/// The session a folder entry belongs to: its name without a leading dot, up
+/// to the first `.`.
+fn session_of(name: &str) -> &str {
+    let name = name.strip_prefix('.').unwrap_or(name);
+    name.split_once('.').map_or(name, |(session, _)| session)
+}
+
+fn lock_file(dir: &Path, session: &str) -> PathBuf {
+    dir.join(format!(".{session}{LOCK_SUFFIX}"))
+}
+
+/// Whether the Tern that owns `session` may still be running. A session
+/// without a lock file is gone, since a session locks before it writes.
+fn is_live(dir: &Path, session: &str) -> bool {
+    match File::open(lock_file(dir, session)) {
+        Err(err) => err.kind() != io::ErrorKind::NotFound,
+        Ok(file) => !try_lock(&file).unwrap_or(false),
+    }
+}
+
+/// Take an exclusive lock on `file` without waiting; `Ok(false)` if another
+/// open file holds it. The lock is released when the file is closed, which
+/// the kernel also does when the process dies.
+#[cfg(unix)]
+fn try_lock(file: &File) -> io::Result<bool> {
+    use std::os::fd::AsRawFd as _;
+    // SAFETY: `flock` only uses the descriptor, which `file` keeps open.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        return Ok(true);
+    }
+    let err = io::Error::last_os_error();
+    match err.kind() {
+        io::ErrorKind::WouldBlock => Ok(false),
+        _ => Err(err),
+    }
+}
+
+/// Without `flock`, every Tern assumes it is the only one.
+#[cfg(not(unix))]
+fn try_lock(_: &File) -> io::Result<bool> {
+    Ok(true)
+}
+
+/// Create `dir` and any missing parent, readable only by the user.
+fn create_private_dir(dir: &Path) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(dir)
+}
+
+/// Options for a new file readable only by the user.
+fn private_file() -> fs::OpenOptions {
+    let mut options = fs::OpenOptions::new();
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options
 }
 
 /// One document's snapshot file plus the floor that orders every write and
 /// removal for it.
 #[derive(Clone, Debug)]
 pub struct RecoverySlot {
-    dir: Arc<Path>,
+    session: Arc<Session>,
     id: Arc<str>,
     floor: Arc<Mutex<u64>>,
 }
 
 impl RecoverySlot {
-    fn new(dir: Arc<Path>, id: String, floor: u64) -> Self {
+    fn new(session: Arc<Session>, id: String, floor: u64) -> Self {
         Self {
-            dir,
+            session,
             id: id.into(),
             floor: Arc::new(Mutex::new(floor)),
         }
     }
 
     fn file(&self) -> PathBuf {
-        self.dir.join(format!("{}{SUFFIX}", self.id))
+        self.session.dir.join(format!("{}{SUFFIX}", self.id))
     }
 
     /// The floor only ever holds a plain number, so a panic elsewhere while it
@@ -126,7 +259,11 @@ impl RecoverySlot {
         document.is_dirty().then(|| Draft {
             slot: self.clone(),
             version: document.version(),
-            path: document.path().map(Path::to_path_buf),
+            path: document
+                .path()
+                .or(document.recovered_from())
+                .map(Path::to_path_buf),
+            bound: document.path().is_some(),
             text: document.buffer().rope().clone(),
         })
     }
@@ -151,17 +288,25 @@ impl RecoverySlot {
 pub struct Draft {
     slot: RecoverySlot,
     version: u64,
+    /// The document's file, or for a recovered copy the file it came from.
     path: Option<PathBuf>,
+    /// Whether saving writes `path`.
+    bound: bool,
     text: Rope,
 }
 
 impl Draft {
-    /// Make this draft the snapshot on disk, atomically. Returns `Ok(false)`,
-    /// writing nothing, when a write or discard at or above its version already
-    /// happened. Blocking I/O, including an fsync.
+    /// Make this draft the snapshot on disk, atomically, and return whether it
+    /// wrote one. Writes nothing when a write or discard at or above its
+    /// version already happened. A draft with no file to save to and no text
+    /// has nothing to recover, so it removes the snapshot instead. Blocking
+    /// I/O, including an fsync.
     pub fn write(self) -> io::Result<bool> {
         if self.version <= *self.slot.floor() {
             return Ok(false);
+        }
+        if !self.bound && self.text.len_bytes() == 0 {
+            return self.slot.discard(self.version).map(|()| false);
         }
         let temp = self.stage()?;
         self.commit(temp)
@@ -170,14 +315,10 @@ impl Draft {
     /// Write a complete, synced temp file next to the snapshot. Holds no lock,
     /// so the main thread never waits on this fsync.
     fn stage(&self) -> io::Result<PathBuf> {
-        fs::create_dir_all(&self.slot.dir)?;
+        self.slot.session.claim()?;
         let nonce = NONCE.fetch_add(1, Ordering::Relaxed);
-        let name = format!(
-            ".{}.{:x}-{nonce:x}{TEMP_SUFFIX}",
-            self.slot.id,
-            std::process::id()
-        );
-        let temp = self.slot.dir.join(name);
+        let name = format!(".{}.{nonce:x}{TEMP_SUFFIX}", self.slot.id);
+        let temp = self.slot.session.dir.join(name);
         let written = self.encode_to(&temp);
         if written.is_err() {
             fs::remove_file(&temp).ok();
@@ -209,16 +350,64 @@ impl Draft {
         let path = self
             .path
             .as_deref()
-            .and_then(|path| std::path::absolute(path).ok());
+            .and_then(|path| std::path::absolute(path).ok())
+            .filter(|path| path.to_str().is_some());
+        let binding = match &path {
+            Some(path) if self.bound => Stamp::of(path).map_or_else(|_| "-".into(), Stamp::encode),
+            _ => "-".to_owned(),
+        };
         let path = path.as_deref().and_then(Path::to_str).unwrap_or_default();
-        let mut file = io::BufWriter::new(fs::File::create(temp)?);
+        let mut file = io::BufWriter::new(private_file().write(true).create_new(true).open(temp)?);
         file.write_all(MAGIC)?;
-        writeln!(file, "{} {}", path.len(), self.text.len_bytes())?;
+        writeln!(file, "{} {} {binding}", path.len(), self.text.len_bytes())?;
         file.write_all(path.as_bytes())?;
         for chunk in self.text.chunks() {
             file.write_all(chunk.as_bytes())?;
         }
         file.into_inner()?.sync_all()
+    }
+}
+
+/// What a document's file looked like when a snapshot was taken. Recovery
+/// binds the document to its file again only if the file still matches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stamp {
+    Missing,
+    Present { modified_ns: u128, len: u64 },
+}
+
+impl Stamp {
+    fn of(path: &Path) -> io::Result<Self> {
+        let meta = match fs::metadata(path) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Self::Missing),
+            meta => meta?,
+        };
+        let since = meta
+            .modified()?
+            .duration_since(UNIX_EPOCH)
+            .map_err(io::Error::other)?;
+        Ok(Self::Present {
+            modified_ns: since.as_nanos(),
+            len: meta.len(),
+        })
+    }
+
+    fn encode(self) -> String {
+        match self {
+            Self::Missing => "missing".to_owned(),
+            Self::Present { modified_ns, len } => format!("{modified_ns}:{len}"),
+        }
+    }
+
+    fn decode(field: &str) -> Option<Self> {
+        if field == "missing" {
+            return Some(Self::Missing);
+        }
+        let (modified_ns, len) = field.split_once(':')?;
+        Some(Self::Present {
+            modified_ns: modified_ns.parse().ok()?,
+            len: len.parse().ok()?,
+        })
     }
 }
 
@@ -228,18 +417,44 @@ pub struct Recovered {
     pub slot: RecoverySlot,
 }
 
-/// `MAGIC`, then "<path_len> <text_len>\n" in decimal bytes, then the path
-/// (empty for Untitled) and the text. Length prefixes need no escaping, since
-/// macOS file names can hold newlines, and the exact total length rejects a
-/// torn or padded file.
-fn decode(bytes: &[u8]) -> Option<(Option<PathBuf>, String)> {
+/// The contents of one snapshot file.
+struct Snapshot {
+    path: Option<PathBuf>,
+    /// `None`: never bind to `path` (Untitled, a recovered copy, or a file
+    /// that couldn't be stamped).
+    stamp: Option<Stamp>,
+    text: String,
+}
+
+impl Snapshot {
+    fn into_document(self) -> Document {
+        match (self.path, self.stamp) {
+            (Some(path), Some(stamp)) if Stamp::of(&path).ok() == Some(stamp) => {
+                Document::recovered(Some(path), None, &self.text)
+            }
+            (path, _) => Document::recovered(None, path, &self.text),
+        }
+    }
+}
+
+/// `MAGIC`, then "<path_len> <text_len> <binding>\n", then the path (empty for
+/// Untitled) and the text. The lengths are decimal byte counts, and the
+/// binding is `-` (never bind), `missing`, or "<mtime_ns>:<len>". Length
+/// prefixes need no escaping, since macOS file names can hold newlines, and
+/// the exact total length rejects a torn or padded file.
+fn decode(bytes: &[u8]) -> Option<Snapshot> {
     let rest = bytes.strip_prefix(MAGIC)?;
     let newline = rest.iter().position(|&byte| byte == b'\n')?;
-    let (path_len, text_len) = std::str::from_utf8(&rest[..newline])
-        .ok()?
-        .split_once(' ')?;
-    let path_len: usize = path_len.parse().ok()?;
-    let text_len: usize = text_len.parse().ok()?;
+    let mut header = std::str::from_utf8(&rest[..newline]).ok()?.split(' ');
+    let path_len: usize = header.next()?.parse().ok()?;
+    let text_len: usize = header.next()?.parse().ok()?;
+    let stamp = match header.next()? {
+        "-" => None,
+        binding => Some(Stamp::decode(binding)?),
+    };
+    if header.next().is_some() {
+        return None;
+    }
     let body = &rest[newline + 1..];
     if body.len() != path_len.checked_add(text_len)? {
         return None;
@@ -250,7 +465,31 @@ fn decode(bytes: &[u8]) -> Option<(Option<PathBuf>, String)> {
         path if Path::new(path).is_absolute() => Some(PathBuf::from(path)),
         _ => return None,
     };
-    Some((path, std::str::from_utf8(text).ok()?.to_owned()))
+    Some(Snapshot {
+        path,
+        stamp,
+        text: std::str::from_utf8(text).ok()?.to_owned(),
+    })
+}
+
+/// The text of every snapshot in `dir`, whichever Tern owns it, sorted,
+/// without taking any: what the folder would give back if every Tern died now.
+#[cfg(any(test, feature = "test-support"))]
+pub fn snapshot_texts(dir: &Path) -> Vec<String> {
+    let mut texts: Vec<String> = fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            name.ends_with(SUFFIX) && !name.starts_with('.')
+        })
+        .filter_map(|entry| decode(&fs::read(entry.path()).ok()?))
+        .map(|snapshot| snapshot.text)
+        .collect();
+    texts.sort();
+    texts
 }
 
 #[cfg(test)]
@@ -287,24 +526,13 @@ mod tests {
         restorable(dir).into_iter().map(|(_, text)| text).collect()
     }
 
-    /// The text of every snapshot file in `dir`, whoever owns it: what a
-    /// crash of every Tern would leave.
-    fn on_disk(dir: &Path) -> Vec<String> {
-        let mut texts: Vec<String> = names(dir)
-            .into_iter()
-            .filter(|name| name.ends_with(SUFFIX) && !name.starts_with('.'))
-            .filter_map(|name| decode(&fs::read(dir.join(name)).ok()?))
-            .map(|(_, text)| text)
-            .collect();
-        texts.sort();
-        texts
-    }
-
+    /// The folder's entries, leaving out session locks.
     fn names(dir: &Path) -> Vec<String> {
         let mut names: Vec<String> = fs::read_dir(dir)
             .map(|entries| {
                 entries
                     .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                    .filter(|name| !name.ends_with(LOCK_SUFFIX))
                     .collect()
             })
             .unwrap_or_default();
@@ -327,6 +555,7 @@ mod tests {
         for document in [&bound, &untitled] {
             assert!(store.slot().capture(document).unwrap().write().unwrap());
         }
+        drop(store);
 
         let mut found = restorable(&dir.join("recovery"));
         found.sort();
@@ -349,6 +578,7 @@ mod tests {
         let document = edited(&text);
         let store = RecoveryStore::new(&dir);
         assert!(store.slot().capture(&document).unwrap().write().unwrap());
+        drop(store);
         assert_eq!(texts(&dir), [text]);
         fs::remove_dir_all(dir).ok();
     }
@@ -367,6 +597,7 @@ mod tests {
                     .unwrap()
             );
         }
+        drop(store);
         let now = SystemTime::now();
         for name in names(&dir) {
             let file = fs::File::options()
@@ -408,10 +639,10 @@ mod tests {
         let slot = RecoveryStore::new(&dir).slot();
         let document = edited("draft");
         assert!(slot.capture(&document).unwrap().write().unwrap());
-        assert_eq!(texts(&dir), ["draft"]);
+        assert_eq!(snapshot_texts(&dir), ["draft"]);
 
         slot.discard(document.version()).unwrap();
-        assert!(texts(&dir).is_empty());
+        assert!(snapshot_texts(&dir).is_empty());
         slot.discard(document.version()).unwrap();
         RecoveryStore::new(&dir).slot().discard(7).unwrap();
         fs::remove_dir_all(dir).ok();
@@ -427,7 +658,7 @@ mod tests {
         assert!(slot.capture(&document).unwrap().write().unwrap());
 
         slot.discard(asked).unwrap();
-        assert_eq!(texts(&dir), ["ab"]);
+        assert_eq!(snapshot_texts(&dir), ["ab"]);
         fs::remove_dir_all(dir).ok();
     }
 
@@ -443,25 +674,29 @@ mod tests {
             !late.write().unwrap(),
             "discard, then a write taken before it"
         );
-        assert!(texts(&dir).is_empty());
+        assert!(snapshot_texts(&dir).is_empty());
 
         let written = slot.capture(&document).unwrap();
         let duplicate = slot.capture(&document).unwrap();
         assert!(!written.write().unwrap(), "same version as the discard");
         assert!(!duplicate.write().unwrap());
-        assert!(texts(&dir).is_empty());
+        assert!(snapshot_texts(&dir).is_empty());
 
         document.insert("b");
         assert!(slot.capture(&document).unwrap().write().unwrap());
         slot.discard(document.version()).unwrap();
         assert!(
-            texts(&dir).is_empty(),
+            snapshot_texts(&dir).is_empty(),
             "write, then a discard at its version"
         );
 
         document.insert("c");
         assert!(slot.capture(&document).unwrap().write().unwrap());
-        assert_eq!(texts(&dir), ["abc"], "a newer edit is written again");
+        assert_eq!(
+            snapshot_texts(&dir),
+            ["abc"],
+            "a newer edit is written again"
+        );
         fs::remove_dir_all(dir).ok();
     }
 
@@ -476,7 +711,7 @@ mod tests {
 
         assert!(newer.write().unwrap());
         assert!(!older.write().unwrap());
-        assert_eq!(texts(&dir), ["ab"]);
+        assert_eq!(snapshot_texts(&dir), ["ab"]);
         fs::remove_dir_all(dir).ok();
     }
 
@@ -519,7 +754,7 @@ mod tests {
                     });
                 }
             });
-            assert_eq!(texts(&dir), [document.text()], "round {round}");
+            assert_eq!(snapshot_texts(&dir), [document.text()], "round {round}");
             slot.discard(document.version()).unwrap();
             assert!(names(&dir).is_empty(), "round {round}: no temp left");
         }
@@ -555,15 +790,19 @@ mod tests {
         for (name, bytes) in &bad {
             fs::write(dir.join(format!("{name}{SUFFIX}")), bytes).unwrap();
         }
-        fs::write(dir.join(format!(".old.1-2{TEMP_SUFFIX}")), &valid).unwrap();
+        let temp = format!(".old.1-2{TEMP_SUFFIX}");
+        fs::write(dir.join(&temp), &valid).unwrap();
         fs::write(dir.join("notes.txt"), &valid).unwrap();
         fs::write(dir.join("valid-text"), &valid).unwrap();
-        let before = names(&dir);
+        drop(store);
 
         assert_eq!(texts(&dir), ["valid"]);
-        let after = names(&dir);
-        let swept: Vec<_> = before.iter().filter(|name| !after.contains(name)).collect();
-        assert_eq!(swept, [&format!(".old.1-2{TEMP_SUFFIX}")]);
+        for (name, bytes) in &bad {
+            let kept = fs::read(dir.join(format!("{name}{SUFFIX}"))).unwrap();
+            assert_eq!(&kept, bytes, "{name} is left as it was");
+        }
+        assert!(dir.join("notes.txt").exists() && dir.join("valid-text").exists());
+        assert!(!dir.join(&temp).exists(), "a dead session's temp is swept");
         fs::remove_dir_all(dir).ok();
     }
 
@@ -594,9 +833,10 @@ mod tests {
     #[test]
     fn a_relative_document_path_is_stored_absolute() {
         let dir = folder("relative");
-        let document = Document::recovered(Some(PathBuf::from("notes/today.md")), "text");
+        let document = Document::recovered(Some(PathBuf::from("notes/today.md")), None, "text");
         let store = RecoveryStore::new(&dir);
         assert!(store.slot().capture(&document).unwrap().write().unwrap());
+        drop(store);
 
         let expected = std::env::current_dir().unwrap().join("notes/today.md");
         assert_eq!(restorable(&dir), [(Some(expected), "text".to_owned())]);
@@ -615,6 +855,7 @@ mod tests {
                 .write()
                 .unwrap()
         );
+        drop(store);
 
         let mut first = RecoveryStore::new(&dir).recover().unwrap();
         assert_eq!(first.len(), 1);
@@ -623,14 +864,18 @@ mod tests {
             !slot.capture(&document).unwrap().write().unwrap(),
             "an unedited recovered document is already on disk"
         );
-        assert_eq!(texts(&dir), ["draft"], "a second crash still has it");
+        assert_eq!(
+            snapshot_texts(&dir),
+            ["draft"],
+            "a second crash still has it"
+        );
 
         document.insert("more ");
         assert!(slot.capture(&document).unwrap().write().unwrap());
-        assert_eq!(texts(&dir), ["more draft"]);
+        assert_eq!(snapshot_texts(&dir), ["more draft"]);
 
         slot.discard(document.version()).unwrap();
-        assert!(texts(&dir).is_empty());
+        assert!(snapshot_texts(&dir).is_empty());
         fs::remove_dir_all(dir).ok();
     }
 
@@ -734,7 +979,7 @@ mod tests {
         let slot = first.slot();
         let mut document = edited("draft");
         assert!(slot.capture(&document).unwrap().write().unwrap());
-        document.insert("more ");
+        document.insert(" more");
         let in_flight = slot.capture(&document).unwrap();
         let temp = in_flight.stage().unwrap();
 
@@ -743,10 +988,10 @@ mod tests {
             "the first Tern is still running"
         );
         assert!(in_flight.commit(temp).unwrap(), "its staged write lands");
-        assert_eq!(on_disk(&dir), ["more draft"]);
+        assert_eq!(snapshot_texts(&dir), ["draft more"]);
 
         drop((first, slot));
-        assert_eq!(texts(&dir), ["more draft"], "recovered once it is gone");
+        assert_eq!(texts(&dir), ["draft more"], "recovered once it is gone");
         fs::remove_dir_all(dir).ok();
     }
 
@@ -761,11 +1006,11 @@ mod tests {
         document.backspace();
         assert!(document.is_dirty());
         slot.capture(&document).unwrap().write().unwrap();
-        assert!(on_disk(&dir).is_empty());
+        assert!(snapshot_texts(&dir).is_empty());
 
         document.insert("again");
         assert!(slot.capture(&document).unwrap().write().unwrap());
-        assert_eq!(on_disk(&dir), ["again"]);
+        assert_eq!(snapshot_texts(&dir), ["again"]);
         fs::remove_dir_all(dir).ok();
     }
 
@@ -781,7 +1026,7 @@ mod tests {
         document.select_all();
         document.backspace();
         assert!(slot.capture(&document).unwrap().write().unwrap());
-        assert_eq!(on_disk(&recovery), [""]);
+        assert_eq!(snapshot_texts(&recovery), [""]);
         fs::remove_dir_all(dir).ok();
     }
 
@@ -796,10 +1041,13 @@ mod tests {
 
         let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&dir), 0o700);
-        let files = names(&dir);
-        assert!(!files.is_empty());
-        for name in files {
-            assert_eq!(mode(&dir.join(&name)), 0o600, "{name}");
+        let files: Vec<PathBuf> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(files.len(), 2, "a snapshot and the session lock");
+        for file in files {
+            assert_eq!(mode(&file), 0o600, "{file:?}");
         }
         fs::remove_dir_all(root).ok();
     }

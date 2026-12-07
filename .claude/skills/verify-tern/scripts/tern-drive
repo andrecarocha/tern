@@ -93,7 +93,8 @@ case "$cmd" in
     echo "killed $p with SIGKILL"
     ;;
   snapshots)
-    # The recovery folder: one <id>.tern-recovery file per unsaved document.
+    # The recovery folder: one <session>.<n>.tern-recovery file per unsaved
+    # document, plus a hidden .<session>.lock per Tern that wrote one.
     echo "recovery dir: $TERN_RECOVERY_DIR"
     ls -la "$TERN_RECOVERY_DIR" 2>/dev/null || echo "(no folder)"
     ;;

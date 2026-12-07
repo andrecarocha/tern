@@ -5607,6 +5607,7 @@ dependencies = [
  "env_logger",
  "futures",
  "gpui",
+ "log",
  "tern_core",
  "url",
 ]
@@ -5615,6 +5616,7 @@ dependencies = [
 name = "tern_core"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "proptest",
  "pulldown-cmark",
  "ropey",

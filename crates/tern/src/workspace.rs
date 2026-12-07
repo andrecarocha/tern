@@ -1,7 +1,8 @@
 //! A document window: transparent titlebar, outline sidebar, editor, and
 //! status bar.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use gpui::{
@@ -68,7 +69,7 @@ impl Workspace {
             // and drops every window right after the quit observers return.
             cx.on_app_quit(|this, cx| {
                 if let Some(Err(err)) = this.capture(cx).map(Draft::write) {
-                    eprintln!("tern: couldn't save a recovery snapshot: {err}");
+                    log::error!("couldn't save a recovery snapshot: {err}");
                 }
                 async {}
             }),
@@ -136,7 +137,7 @@ impl Workspace {
                 if let Some(draft) = this.capture(cx) {
                     cx.background_spawn(async move {
                         if let Err(err) = draft.write() {
-                            eprintln!("tern: couldn't save a recovery snapshot: {err}");
+                            report_autosave_error(err);
                         }
                     })
                     .detach();
@@ -159,7 +160,7 @@ impl Workspace {
             .as_ref()
             .map(|slot| slot.discard(through_version))
         {
-            eprintln!("tern: couldn't remove a recovery snapshot: {err}");
+            log::error!("couldn't remove a recovery snapshot: {err}");
         }
     }
 
@@ -179,15 +180,14 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Task<bool> {
         let doc = self.editor.read(cx).document();
-        let existing = doc.path().map(|p| p.to_path_buf());
-
-        if let (Some(_), false) = (&existing, force_prompt) {
+        if doc.path().is_some() && !force_prompt {
             let result = self.editor.update(cx, |e, _| e.document_mut().save());
             self.report_save(result, window, cx);
             let saved = !self.editor.read(cx).document().is_dirty();
             return Task::ready(saved);
         }
 
+        let existing = doc.path().or(doc.recovered_from()).map(Path::to_path_buf);
         let directory = existing
             .as_ref()
             .and_then(|p| p.parent().map(|p| p.to_path_buf()))
@@ -520,12 +520,19 @@ fn dirs_home() -> Option<PathBuf> {
     std::env::var_os("HOME").map(PathBuf::from)
 }
 
+/// Logged once: a failing folder fails every 2 s.
+fn report_autosave_error(err: std::io::Error) {
+    static REPORTED: AtomicBool = AtomicBool::new(false);
+    if !REPORTED.swap(true, Ordering::Relaxed) {
+        log::error!("couldn't save a recovery snapshot: {err}");
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-
     use gpui::{EntityInputHandler, TestAppContext, WindowHandle};
     use tern_core::RecoveryStore;
+    use tern_core::recovery::snapshot_texts as snapshots;
 
     use super::*;
 
@@ -558,15 +565,6 @@ mod tests {
     ) -> WindowHandle<Workspace> {
         let slot = store.slot();
         cx.add_window(|window, cx| Workspace::new(document, Some(slot), window, cx))
-    }
-
-    fn snapshots(dir: &Path) -> Vec<String> {
-        RecoveryStore::new(dir)
-            .recover()
-            .unwrap()
-            .into_iter()
-            .map(|recovered| recovered.document.text())
-            .collect()
     }
 
     fn advance(seconds: f64, cx: &mut TestAppContext) {

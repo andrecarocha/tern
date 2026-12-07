@@ -148,6 +148,13 @@ table cache key.
   back text the user saved or discarded. At launch, `reopen` shows every
   snapshot in a dirty window before the launch paths open, so opening a
   recovered file activates its recovered window. One alert follows.
+  Each snapshot records the file's modification time and length. If the file
+  changed or disappeared after the snapshot, the window opens unbound as
+  "name (recovered)", and saving it asks for a new path. Each running Tern is
+  a session: its files are named after it, and it holds an `flock` on
+  `.<session>.lock` until it exits or dies. Launch takes only the files of
+  sessions whose lock is free, so a second Tern on the same folder leaves a
+  running one's snapshots alone. The folder is 0700 and its files 0600.
 
 ## Threading
 
