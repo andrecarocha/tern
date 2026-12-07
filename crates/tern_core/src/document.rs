@@ -582,7 +582,10 @@ fn write_file(path: &Path, buffer: &Buffer) -> io::Result<()> {
             .write(true)
             .truncate(true)
             .open(&target)?;
-        return write_buffer(&mut file, buffer);
+        write_buffer(&mut file, buffer)?;
+        #[cfg(test)]
+        tests::in_place_write_fail_point()?;
+        return Ok(());
     }
 
     let dir = target.parent().filter(|p| !p.as_os_str().is_empty());
@@ -826,11 +829,55 @@ mod tests {
         dir
     }
 
-    fn open_append_save(path: &Path, extra: &str) {
+    fn open_append(path: &Path, extra: &str) -> Document {
         let mut d = Document::open(path).unwrap();
         d.set_selection(Selection::cursor(d.buffer().len()));
         d.insert(extra);
-        d.save().unwrap();
+        d
+    }
+
+    fn open_append_save(path: &Path, extra: &str) {
+        open_append(path, extra).save().unwrap();
+    }
+
+    fn dir_entries(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    thread_local! {
+        static FAIL_IN_PLACE_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// Makes the next in-place write on this thread fail as if the disk filled up.
+    pub(super) fn in_place_write_fail_point() -> io::Result<()> {
+        if FAIL_IN_PLACE_WRITE.take() {
+            Err(io::ErrorKind::StorageFull.into())
+        } else {
+            Ok(())
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn set_flags(path: &Path, flags: u32) {
+        use std::os::unix::ffi::OsStrExt as _;
+        let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        let rc = unsafe { libc::chflags(c_path.as_ptr(), flags) };
+        assert_eq!(rc, 0, "chflags failed: {}", io::Error::last_os_error());
+    }
+
+    #[cfg(target_os = "macos")]
+    fn chmod(args: &[&str], path: &Path) {
+        let status = std::process::Command::new("/bin/chmod")
+            .args(args)
+            .arg(path)
+            .status()
+            .unwrap();
+        assert!(status.success(), "chmod {args:?} failed");
     }
 
     #[cfg(unix)]
@@ -871,6 +918,187 @@ mod tests {
         assert_eq!(fs::read_to_string(&a).unwrap(), "shared via a");
         assert_eq!(fs::read_to_string(&b).unwrap(), "shared via a");
         assert_eq!(fs::metadata(&a).unwrap().nlink(), 2);
+        assert_eq!(dir_entries(&dir), ["a.md", "b.md"]);
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn save_works_for_the_longest_file_name() {
+        let dir = scratch_dir("long-name");
+        let path = dir.join(format!("{}.md", "n".repeat(252)));
+        fs::write(&path, "text").unwrap();
+
+        open_append_save(&path, " more");
+
+        assert_eq!(fs::read_to_string(&path).unwrap(), "text more");
+        assert_eq!(dir_entries(&dir).len(), 1);
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_in_place_save_keeps_the_new_text_in_a_file_named_in_the_error() {
+        let dir = scratch_dir("hardlink-fail");
+        let a = dir.join("a.md");
+        fs::write(&a, "shared").unwrap();
+        fs::hard_link(&a, dir.join("b.md")).unwrap();
+        let mut d = open_append(&a, " edited");
+
+        FAIL_IN_PLACE_WRITE.set(true);
+        let err = d.save().unwrap_err();
+
+        assert_eq!(err.kind(), io::ErrorKind::StorageFull);
+        let copies: Vec<String> = dir_entries(&dir)
+            .into_iter()
+            .filter(|name| name != "a.md" && name != "b.md")
+            .collect();
+        assert_eq!(
+            copies.len(),
+            1,
+            "expected one copy of the new text: {copies:?}"
+        );
+        assert!(
+            err.to_string().contains(&copies[0]),
+            "error does not name the copy: {err}"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join(&copies[0])).unwrap(),
+            "shared edited"
+        );
+        assert!(d.is_dirty());
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn failed_save_of_a_locked_file_leaves_no_temp_file_and_later_saves_work() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = scratch_dir("locked");
+        let path = dir.join("locked.md");
+        fs::write(&path, "text").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+        set_flags(&path, libc::UF_IMMUTABLE);
+        let mut d = open_append(&path, " more");
+
+        assert!(d.save().is_err());
+        assert_eq!(dir_entries(&dir), ["locked.md"]);
+
+        set_flags(&path, 0);
+        d.save().unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "text more");
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn save_refused_by_an_acl_leaves_no_temp_file() {
+        let dir = scratch_dir("acl-refused");
+        let path = dir.join("keep.md");
+        fs::write(&path, "text").unwrap();
+        chmod(&["+a", "everyone deny delete"], &path);
+
+        let result = open_append(&path, " more").save();
+        let entries = dir_entries(&dir);
+        for name in &entries {
+            chmod(&["-N"], &dir.join(name));
+        }
+
+        assert!(result.is_err());
+        assert_eq!(entries, ["keep.md"]);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "text");
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn save_keeps_the_acl() {
+        let dir = scratch_dir("acl-kept");
+        let path = dir.join("shared.md");
+        fs::write(&path, "text").unwrap();
+        chmod(&["+a", "everyone deny chown"], &path);
+
+        open_append_save(&path, " more");
+
+        let listing = std::process::Command::new("/bin/ls")
+            .arg("-le")
+            .arg(&path)
+            .output()
+            .unwrap();
+        let listing = String::from_utf8_lossy(&listing.stdout);
+        assert!(listing.contains("deny chown"), "ACL lost: {listing}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "text more");
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_through_a_dangling_symlink_creates_the_target_and_keeps_the_link() {
+        use std::os::unix::fs::symlink;
+        let is_link = |path: &Path| fs::symlink_metadata(path).unwrap().file_type().is_symlink();
+        let dir = scratch_dir("dangling");
+        fs::create_dir_all(dir.join("notes/real")).unwrap();
+        let link = dir.join("link.md");
+        let hop = dir.join("notes/hop.md");
+        symlink("notes/hop.md", &link).unwrap();
+        symlink("real/new.md", &hop).unwrap();
+
+        Document::from_text("new text").save_as(&link).unwrap();
+
+        assert!(is_link(&link) && is_link(&hop));
+        assert_eq!(
+            fs::read_to_string(dir.join("notes/real/new.md")).unwrap(),
+            "new text"
+        );
+
+        let orphan = dir.join("orphan.md");
+        symlink("missing-dir/new.md", &orphan).unwrap();
+        assert!(Document::from_text("text").save_as(&orphan).is_err());
+        assert!(is_link(&orphan));
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_keeps_the_group() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let dir = scratch_dir("group");
+        let path = dir.join("shared.md");
+        fs::write(&path, "text").unwrap();
+        let default_gid = fs::metadata(&path).unwrap().gid();
+        let count = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
+        let mut groups = vec![0; usize::try_from(count).unwrap()];
+        unsafe { libc::getgroups(count, groups.as_mut_ptr()) };
+        let Some(gid) = groups.into_iter().find(|&gid| {
+            gid != default_gid && std::os::unix::fs::chown(&path, None, Some(gid)).is_ok()
+        }) else {
+            eprintln!("save_keeps_the_group skipped: no second group to test with");
+            return;
+        };
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+
+        open_append_save(&path, " more");
+
+        let meta = fs::metadata(&path).unwrap();
+        assert_eq!(meta.gid(), gid);
+        assert_eq!(meta.permissions().mode() & 0o7777, 0o640);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "text more");
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn save_keeps_the_hidden_flag() {
+        use std::os::macos::fs::MetadataExt as _;
+        let dir = scratch_dir("hidden");
+        let path = dir.join("hidden.md");
+        fs::write(&path, "text").unwrap();
+        set_flags(&path, libc::UF_HIDDEN);
+
+        open_append_save(&path, " more");
+
+        let flags = fs::metadata(&path).unwrap().st_flags();
+        assert_ne!(flags & libc::UF_HIDDEN, 0, "hidden flag lost: {flags:#x}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "text more");
         fs::remove_dir_all(dir).ok();
     }
 

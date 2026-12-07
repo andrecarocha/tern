@@ -16,3 +16,6 @@ libc.workspace = true
 
 [dev-dependencies]
 proptest = { version = "=1.7.0", default-features = false, features = ["std"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+libc.workspace = true
