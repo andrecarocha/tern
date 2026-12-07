@@ -287,6 +287,19 @@ mod tests {
         restorable(dir).into_iter().map(|(_, text)| text).collect()
     }
 
+    /// The text of every snapshot file in `dir`, whoever owns it: what a
+    /// crash of every Tern would leave.
+    fn on_disk(dir: &Path) -> Vec<String> {
+        let mut texts: Vec<String> = names(dir)
+            .into_iter()
+            .filter(|name| name.ends_with(SUFFIX) && !name.starts_with('.'))
+            .filter_map(|name| decode(&fs::read(dir.join(name)).ok()?))
+            .map(|(_, text)| text)
+            .collect();
+        texts.sort();
+        texts
+    }
+
     fn names(dir: &Path) -> Vec<String> {
         let mut names: Vec<String> = fs::read_dir(dir)
             .map(|entries| {
@@ -619,5 +632,175 @@ mod tests {
         slot.discard(document.version()).unwrap();
         assert!(texts(&dir).is_empty());
         fs::remove_dir_all(dir).ok();
+    }
+
+    /// (title, path, text) of what the next launch restores.
+    fn reopened(dir: &Path) -> Vec<(String, Option<PathBuf>, String)> {
+        let mut found: Vec<_> = RecoveryStore::new(dir)
+            .recover()
+            .unwrap()
+            .into_iter()
+            .map(|Recovered { document, .. }| {
+                let path = document.path().map(Path::to_path_buf);
+                (document.title(), path, document.text())
+            })
+            .collect();
+        found.sort();
+        found
+    }
+
+    #[test]
+    fn a_file_changed_or_deleted_after_the_snapshot_restores_as_an_unbound_copy() {
+        let dir = folder("changed");
+        let docs = dir.join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        let [same, changed, touched, deleted] =
+            ["same.md", "changed.md", "touched.md", "deleted.md"].map(|name| docs.join(name));
+        let store = RecoveryStore::new(dir.join("recovery"));
+        for file in [&same, &changed, &touched, &deleted] {
+            fs::write(file, "on disk").unwrap();
+            let mut document = Document::open(file).unwrap();
+            document.insert("unsaved ");
+            assert!(store.slot().capture(&document).unwrap().write().unwrap());
+        }
+        drop(store);
+
+        fs::write(&changed, "edited elsewhere after the crash").unwrap();
+        let later =
+            fs::metadata(&touched).unwrap().modified().unwrap() + std::time::Duration::from_secs(5);
+        fs::write(&touched, "ON DISK").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&touched)
+            .unwrap()
+            .set_modified(later)
+            .unwrap();
+        fs::remove_file(&deleted).unwrap();
+
+        let text = || "unsaved on disk".to_owned();
+        assert_eq!(
+            reopened(&dir.join("recovery")),
+            [
+                ("changed.md (recovered)".to_owned(), None, text()),
+                ("deleted.md (recovered)".to_owned(), None, text()),
+                ("same.md".to_owned(), Some(same), text()),
+                ("touched.md (recovered)".to_owned(), None, text()),
+            ]
+        );
+        assert_eq!(
+            fs::read_to_string(&changed).unwrap(),
+            "edited elsewhere after the crash"
+        );
+        assert_eq!(fs::read_to_string(&touched).unwrap(), "ON DISK");
+        assert!(!deleted.exists());
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_recovered_copy_stays_a_copy_after_another_crash() {
+        let dir = folder("copy-again");
+        let file = dir.join("note.md");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&file, "on disk").unwrap();
+        let mut document = Document::open(&file).unwrap();
+        document.insert("unsaved ");
+        let recovery = dir.join("recovery");
+        let store = RecoveryStore::new(&recovery);
+        assert!(store.slot().capture(&document).unwrap().write().unwrap());
+        drop(store);
+        fs::write(&file, "edited elsewhere").unwrap();
+
+        let store = RecoveryStore::new(&recovery);
+        let Recovered { mut document, slot } = store.recover().unwrap().remove(0);
+        document.insert("more ");
+        assert!(slot.capture(&document).unwrap().write().unwrap());
+        drop((store, slot));
+
+        assert_eq!(
+            reopened(&recovery),
+            [(
+                "note.md (recovered)".to_owned(),
+                None,
+                "more unsaved on disk".to_owned()
+            )]
+        );
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_second_running_tern_leaves_the_first_ones_snapshots_and_temps_alone() {
+        let dir = folder("live");
+        let first = RecoveryStore::new(&dir);
+        let slot = first.slot();
+        let mut document = edited("draft");
+        assert!(slot.capture(&document).unwrap().write().unwrap());
+        document.insert("more ");
+        let in_flight = slot.capture(&document).unwrap();
+        let temp = in_flight.stage().unwrap();
+
+        assert!(
+            RecoveryStore::new(&dir).recover().unwrap().is_empty(),
+            "the first Tern is still running"
+        );
+        assert!(in_flight.commit(temp).unwrap(), "its staged write lands");
+        assert_eq!(on_disk(&dir), ["more draft"]);
+
+        drop((first, slot));
+        assert_eq!(texts(&dir), ["more draft"], "recovered once it is gone");
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn an_untitled_document_emptied_leaves_nothing_to_recover() {
+        let dir = folder("emptied");
+        let slot = RecoveryStore::new(&dir).slot();
+        let mut document = edited("draft");
+        assert!(slot.capture(&document).unwrap().write().unwrap());
+
+        document.select_all();
+        document.backspace();
+        assert!(document.is_dirty());
+        slot.capture(&document).unwrap().write().unwrap();
+        assert!(on_disk(&dir).is_empty());
+
+        document.insert("again");
+        assert!(slot.capture(&document).unwrap().write().unwrap());
+        assert_eq!(on_disk(&dir), ["again"]);
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn an_emptied_file_keeps_its_snapshot_since_saving_would_empty_the_file() {
+        let dir = folder("emptied-file");
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("note.md");
+        fs::write(&file, "on disk").unwrap();
+        let recovery = dir.join("recovery");
+        let slot = RecoveryStore::new(&recovery).slot();
+        let mut document = Document::open(&file).unwrap();
+        document.select_all();
+        document.backspace();
+        assert!(slot.capture(&document).unwrap().write().unwrap());
+        assert_eq!(on_disk(&recovery), [""]);
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_folder_and_its_files_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = folder("private");
+        let dir = root.join("Tern").join("Recovery");
+        let slot = RecoveryStore::new(&dir).slot();
+        assert!(slot.capture(&edited("secret")).unwrap().write().unwrap());
+
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&dir), 0o700);
+        let files = names(&dir);
+        assert!(!files.is_empty());
+        for name in files {
+            assert_eq!(mode(&dir.join(&name)), 0o600, "{name}");
+        }
+        fs::remove_dir_all(root).ok();
     }
 }

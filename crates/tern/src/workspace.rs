@@ -708,6 +708,64 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn a_failed_save_keeps_the_snapshot(cx: &mut TestAppContext) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = recovery_folder("ws-save-fails");
+        let docs = dir.join("docs");
+        std::fs::create_dir_all(&docs).unwrap();
+        let path = docs.join("note.md");
+        std::fs::write(&path, "").unwrap();
+        let recovery = dir.join("recovery");
+        let store = RecoveryStore::new(&recovery);
+        let handle = autosaving(Document::open(&path).unwrap(), &store, cx);
+        type_text(handle, "kept", cx);
+        advance(2., cx);
+        assert_eq!(snapshots(&recovery), ["kept"]);
+
+        let permissions = |mode| std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(&docs, permissions(0o555)).unwrap();
+        let saved = handle
+            .update(cx, |workspace, window, cx| {
+                workspace.save_document(false, window, cx)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        std::fs::set_permissions(&docs, permissions(0o755)).unwrap();
+        let (message, _) = cx.pending_prompt().expect("a save-failed alert");
+        assert_eq!(message, "The document could not be saved.");
+        cx.simulate_prompt_answer("Ok");
+        assert!(!saved.await);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
+        assert_eq!(snapshots(&recovery), ["kept"]);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[gpui::test]
+    async fn save_as_removes_the_snapshot(cx: &mut TestAppContext) {
+        let dir = recovery_folder("ws-save-as");
+        std::fs::create_dir_all(&dir).unwrap();
+        let recovery = dir.join("recovery");
+        let store = RecoveryStore::new(&recovery);
+        let handle = autosaving(Document::new(), &store, cx);
+        type_text(handle, "named", cx);
+        advance(2., cx);
+        assert_eq!(snapshots(&recovery), ["named"]);
+
+        let saved = handle
+            .update(cx, |workspace, window, cx| {
+                workspace.save_document(true, window, cx)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let path = dir.join("named.md");
+        cx.simulate_new_path_selection(|_| Some(path.clone()));
+        assert!(saved.await);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "named");
+        assert!(snapshots(&recovery).is_empty());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[gpui::test]
     fn closing_with_dont_save_removes_the_snapshot_and_the_pending_timer_writes_nothing(
         cx: &mut TestAppContext,
     ) {

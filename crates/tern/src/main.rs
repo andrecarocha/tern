@@ -799,6 +799,58 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn a_file_changed_since_its_snapshot_restores_as_a_copy_that_saving_never_writes_over(
+        cx: &mut TestAppContext,
+    ) {
+        let (dir, files) = scratch("restore-changed", &["a.md"]);
+        std::fs::write(&files[0], "disk a").unwrap();
+        let recovery = dir.join("recovery");
+        leave_snapshot(&recovery, Some(&files[0]), "typed, ");
+        std::fs::write(&files[0], "edited elsewhere").unwrap();
+
+        cx.update(|cx| {
+            let recovered = enable_recovery(recovery.clone(), cx);
+            let titles = reopen(recovered, cx);
+            announce_recovered(&titles, cx);
+        });
+        cx.run_until_parked();
+        let (message, detail) = cx.pending_prompt().expect("a recovery alert");
+        assert_eq!(message, "Tern recovered unsaved changes to “a.md”.");
+        assert!(
+            detail.contains("“a.md” changed on disk since"),
+            "names the changed file: {detail}"
+        );
+        cx.simulate_prompt_answer("Ok");
+        assert_eq!(shown(cx), [(None, "typed, disk a".to_owned(), true)]);
+        let copy = cx.update(|cx| workspaces(cx).next()).unwrap();
+        let title = copy
+            .read_with(cx, |w, cx| w.editor().read(cx).document().title())
+            .unwrap();
+        assert_eq!(title, "a.md (recovered)");
+
+        let outcome = copy
+            .update(cx, |workspace, window, cx| {
+                workspace.confirm_close(window, cx)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        answer("a.md (recovered)", "Save", cx);
+        let saved_as = dir.join("a copy.md");
+        cx.simulate_new_path_selection(|directory| {
+            assert_eq!(directory, dir, "suggests the original folder");
+            Some(saved_as.clone())
+        });
+        assert_eq!(outcome.await, CloseOutcome::NothingToLose);
+        assert_eq!(
+            std::fs::read_to_string(&files[0]).unwrap(),
+            "edited elsewhere"
+        );
+        assert_eq!(std::fs::read_to_string(&saved_as).unwrap(), "typed, disk a");
+        assert!(snapshots(&recovery).is_empty());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[gpui::test]
     fn restore_alert_names_a_single_document(cx: &mut TestAppContext) {
         let (dir, _) = scratch("restore-one", &[]);
         let recovery = dir.join("recovery");
