@@ -123,10 +123,18 @@ struct Search {
     found: Option<Found>,
     /// The search in flight and the document version it searches.
     running: Option<(u64, Task<()>)>,
-    /// A step asked for while the results were stale, and the document
-    /// version it was asked at. An edit since then cancels it, so a late
+    /// A step asked for while the results were stale, and when. An edit, a
+    /// selection change or a focus change since then cancels it, so a late
     /// search never moves the selection under the user's typing.
-    pending: Option<(FindStep, u64)>,
+    pending: Option<(FindStep, Moment)>,
+}
+
+/// What a waiting find step must still find when its search lands.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Moment {
+    version: u64,
+    selection: Selection,
+    focused: bool,
 }
 
 struct Found {
@@ -422,7 +430,13 @@ impl Editor {
 
     /// Search for `query`, ignoring case, and take `step` once the matches are
     /// found. The matches follow the document until [`Self::end_find`].
-    pub fn find(&mut self, query: &str, step: Option<FindStep>, cx: &mut Context<Self>) {
+    pub fn find(
+        &mut self,
+        query: &str,
+        step: Option<FindStep>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         let search = self.search.get_or_insert_default();
         if search.query != query {
             search.query = query.into();
@@ -430,18 +444,29 @@ impl Editor {
         }
         search.pending = None;
         match step {
-            Some(step) => self.find_step(step, cx),
+            Some(step) => self.find_step(step, window, cx),
             None => cx.notify(),
         }
     }
 
     /// Select the next or previous match, as soon as the matches are current.
-    pub fn find_step(&mut self, step: FindStep, cx: &mut Context<Self>) {
+    pub fn find_step(&mut self, step: FindStep, window: &Window, cx: &mut Context<Self>) {
         if self.current_results().is_some() {
             self.select_match(step, cx);
-        } else if let Some(search) = &mut self.search {
-            search.pending = Some((step, self.document.version()));
-            cx.notify();
+        } else {
+            let now = self.moment(window);
+            if let Some(search) = &mut self.search {
+                search.pending = Some((step, now));
+                cx.notify();
+            }
+        }
+    }
+
+    fn moment(&self, window: &Window) -> Moment {
+        Moment {
+            version: self.document.version(),
+            selection: self.document.selection(),
+            focused: self.focus_handle.is_focused(window),
         }
     }
 
@@ -505,7 +530,7 @@ impl Editor {
 
     /// Start a background search if the results are stale and none is
     /// running for this version.
-    fn sync_search(&mut self, cx: &mut Context<Self>) {
+    fn sync_search(&mut self, window: &Window, cx: &mut Context<Self>) {
         if self.current_results().is_some() {
             return;
         }
@@ -518,7 +543,7 @@ impl Editor {
         }
         let buffer = self.document.buffer().clone();
         let query = search.query.clone();
-        let task = cx.spawn(async move |this, cx| {
+        let task = cx.spawn_in(window, async move |this, cx| {
             let found = cx
                 .background_spawn(async move {
                     let matches = Matches::find(&buffer, &query);
@@ -529,19 +554,20 @@ impl Editor {
                     }
                 })
                 .await;
-            this.update(cx, |editor, cx| editor.found(found, cx)).ok();
+            this.update_in(cx, |editor, window, cx| editor.found(found, window, cx))
+                .ok();
         });
         search.running = Some((version, task));
     }
 
-    fn found(&mut self, found: Found, cx: &mut Context<Self>) {
-        let version = self.document.version();
+    fn found(&mut self, found: Found, window: &Window, cx: &mut Context<Self>) {
+        let now = self.moment(window);
         let Some(search) = &mut self.search else {
             return;
         };
         search.running = None;
         search.found = Some(found);
-        search.pending = search.pending.filter(|&(_, at)| at == version);
+        search.pending = search.pending.filter(|&(_, asked)| asked == now);
         if self.current_results().is_some()
             && let Some((step, _)) = self.search.as_mut().and_then(|s| s.pending.take())
         {
@@ -1558,8 +1584,8 @@ impl EntityInputHandler for Editor {
 }
 
 impl Render for Editor {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.sync_search(cx);
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_search(window, cx);
         macro_rules! on {
             ($action:ty, |$doc:ident| $body:expr) => {
                 cx.listener(

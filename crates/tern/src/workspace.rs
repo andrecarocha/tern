@@ -274,7 +274,7 @@ impl Workspace {
         }
         if has_query {
             self.editor
-                .update(cx, |editor, cx| editor.find_step(step, cx));
+                .update(cx, |editor, cx| editor.find_step(step, window, cx));
         }
         cx.notify();
     }
@@ -789,6 +789,21 @@ mod tests {
         cx.dispatch_keystroke(handle.into(), Keystroke::parse("cmd-g").unwrap());
         cx.dispatch_keystroke(handle.into(), Keystroke::parse("right").unwrap());
         assert_eq!(seen(handle, cx), (2..2, label("3 matches"), true));
+    }
+
+    #[gpui::test]
+    fn an_edit_that_keeps_the_caret_still_cancels_a_late_jump(cx: &mut TestAppContext) {
+        let (handle, mut cx) = window_on("ab ab ab", cx);
+        let cx = &mut cx;
+        cx.simulate_keystrokes("cmd-f");
+        cx.simulate_input("ab");
+        cx.simulate_keystrokes("escape left");
+        assert_eq!(seen(handle, cx), (0..0, None, false));
+        cx.dispatch_keystroke(handle.into(), Keystroke::parse("cmd-g").unwrap());
+        // Forward delete edits the text without moving the caret.
+        cx.dispatch_keystroke(handle.into(), Keystroke::parse("delete").unwrap());
+        assert_eq!(seen(handle, cx), (0..0, label("2 matches"), true));
+        assert_eq!(text(handle, cx), "b ab ab");
     }
 
     #[gpui::test]

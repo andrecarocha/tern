@@ -65,7 +65,7 @@ impl FindBar {
         }
         let query = self.committed_query();
         self.editor
-            .update(cx, |editor, cx| editor.find(&query, None, cx));
+            .update(cx, |editor, cx| editor.find(&query, None, window, cx));
         cx.notify();
     }
 
@@ -86,19 +86,33 @@ impl FindBar {
         }
     }
 
-    /// Replace `range` of the query with `text`, then search from the
-    /// selection so the match grows in place as the query does.
-    fn edit(&mut self, range: Range<usize>, text: &str, cx: &mut Context<Self>) {
+    /// Replace `range` of the query with `text`, with `marked` the part of
+    /// the new query an input method is still composing.
+    fn edit(
+        &mut self,
+        range: Range<usize>,
+        text: &str,
+        marked: Option<Range<usize>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.query.replace_range(range, text);
+        self.marked = marked;
         self.all_selected = false;
+        self.search(window, cx);
+    }
+
+    /// Search from the selection, so the match grows in place as the query
+    /// does.
+    fn search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let query = self.committed_query();
         self.editor.update(cx, |editor, cx| {
-            editor.find(&query, Some(FindStep::FromSelection), cx)
+            editor.find(&query, Some(FindStep::FromSelection), window, cx)
         });
         cx.notify();
     }
 
-    fn backspace(&mut self, _: &Backspace, _: &mut Window, cx: &mut Context<Self>) {
+    fn backspace(&mut self, _: &Backspace, window: &mut Window, cx: &mut Context<Self>) {
         let range = if self.all_selected {
             self.selected_range()
         } else {
@@ -110,14 +124,14 @@ impl FindBar {
             start..self.query.len()
         };
         if !range.is_empty() {
-            self.edit(range, "", cx);
+            self.edit(range, "", None, window, cx);
         }
     }
 
-    fn paste(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
+    fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
             let text = text.replace("\r\n", " ").replace(['\n', '\r'], " ");
-            self.edit(self.selected_range(), &text, cx);
+            self.edit(self.selected_range(), &text, None, window, cx);
         }
     }
 
@@ -343,20 +357,21 @@ impl EntityInputHandler for FindBar {
             .map(|r| to_utf16(&self.query, r.start)..to_utf16(&self.query, r.end))
     }
 
-    fn unmark_text(&mut self, _: &mut Window, _: &mut Context<Self>) {
-        self.marked = None;
+    fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.marked.take().is_some() {
+            self.search(window, cx);
+        }
     }
 
     fn replace_text_in_range(
         &mut self,
         range_utf16: Option<Range<usize>>,
         text: &str,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let range = self.input_range(range_utf16);
-        self.marked = None;
-        self.edit(range, text, cx);
+        self.edit(range, text, None, window, cx);
     }
 
     fn replace_and_mark_text_in_range(
@@ -364,12 +379,12 @@ impl EntityInputHandler for FindBar {
         range_utf16: Option<Range<usize>>,
         text: &str,
         _new_selected_range_utf16: Option<Range<usize>>,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let range = self.input_range(range_utf16);
-        self.marked = (!text.is_empty()).then(|| range.start..range.start + text.len());
-        self.edit(range, text, cx);
+        let marked = (!text.is_empty()).then(|| range.start..range.start + text.len());
+        self.edit(range, text, marked, window, cx);
     }
 
     fn bounds_for_range(
