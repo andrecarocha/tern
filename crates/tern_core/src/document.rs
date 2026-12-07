@@ -8,6 +8,7 @@ use std::fs;
 use std::io::{self, Write as _};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Instant;
 
 use crate::Buffer;
@@ -76,7 +77,8 @@ impl Document {
 
     /// Write the document to its path without changing which file that path
     /// names: symlinks are followed, hard links stay shared, and the file
-    /// keeps its permissions, ACLs, extended attributes and creation date.
+    /// keeps its permissions, group, ACL, extended attributes, hidden flag
+    /// and creation date.
     pub fn save(&mut self) -> io::Result<()> {
         let path = self
             .path
@@ -571,52 +573,156 @@ fn list_marker(line: &str) -> Option<ListMarker> {
     None
 }
 
-/// Writes a temp file next to the real target and renames it over the target,
-/// so a crash mid-save can never truncate the user's file. A file with other
-/// hard links is written in place instead, because a rename would detach it.
+/// Writes the buffer to the file `path` names. A file with one link gets a
+/// complete temp file renamed over it, so a crash leaves either the old or the
+/// new text. A rename would detach a file with other hard links, so that file
+/// is overwritten in place after a complete copy of the new text is written
+/// beside it. If the overwrite fails, the copy stays and the error names it.
 fn write_file(path: &Path, buffer: &Buffer) -> io::Result<()> {
-    let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let target = resolve_symlinks(path)?;
     let original = fs::metadata(&target).ok();
-    if original.as_ref().is_some_and(has_other_hard_links) {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .truncate(true)
-            .open(&target)?;
-        write_buffer(&mut file, buffer)?;
-        #[cfg(test)]
-        tests::in_place_write_fail_point()?;
-        return Ok(());
+    let mut temp = TempFile::create_beside(&target, original.is_some())?;
+    write_text(&mut temp.file, buffer)?;
+    let Some(meta) = &original else {
+        temp.file.sync_all()?;
+        return temp.rename_to(&target);
+    };
+    if has_other_hard_links(meta) {
+        temp.file.sync_all()?;
+        return overwrite_in_place(&target, buffer, temp);
     }
-
-    let dir = target.parent().filter(|p| !p.as_os_str().is_empty());
-    let dir = dir.unwrap_or(Path::new("."));
-    let file_name = target.file_name().and_then(|n| n.to_str()).unwrap_or("doc");
-    let tmp = dir.join(format!(".{file_name}.tern-tmp"));
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    if let Some(meta) = &original {
-        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
-        // Create with the original mode so private text is never readable by others, even briefly.
-        options.mode(meta.permissions().mode() & 0o777);
-    }
-    let mut file = options.open(&tmp)?;
-    if let Some(meta) = &original {
-        // Best effort: some volumes reject these, and that must not block saving the text.
-        #[cfg(target_os = "macos")]
-        copy_macos_metadata(&target, &tmp, &file, meta);
-        file.set_permissions(meta.permissions()).ok();
-    }
-    write_buffer(&mut file, buffer)?;
-    drop(file);
-    fs::rename(&tmp, &target)
+    copy_group_and_mode(meta, &temp.file, &target);
+    #[cfg(target_os = "macos")]
+    let source = macos::copy_attributes(meta, &temp.file, &target);
+    temp.file.sync_all()?;
+    temp.rename_to(&target)?;
+    #[cfg(target_os = "macos")]
+    macos::copy_acl(source, &temp.file, &target);
+    Ok(())
 }
 
-fn write_buffer(file: &mut fs::File, buffer: &Buffer) -> io::Result<()> {
+/// Follows symlinks to the file a save writes, even when the last link
+/// dangles, so the save creates the link's target instead of replacing the link.
+fn resolve_symlinks(path: &Path) -> io::Result<PathBuf> {
+    const MAX_SYMLINKS: usize = 32;
+    if let Ok(target) = fs::canonicalize(path) {
+        return Ok(target);
+    }
+    let mut target = path.to_path_buf();
+    for _ in 0..MAX_SYMLINKS {
+        if !fs::symlink_metadata(&target).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            return Ok(target);
+        }
+        let next = fs::read_link(&target)?;
+        target = match target.parent() {
+            Some(dir) => dir.join(next),
+            None => next,
+        };
+    }
+    Err(io::Error::other("too many levels of symbolic links"))
+}
+
+fn overwrite_in_place(target: &Path, buffer: &Buffer, copy: TempFile) -> io::Result<()> {
+    let mut file = fs::OpenOptions::new().write(true).open(target)?;
+    let result = (|| {
+        write_text(&mut file, buffer)?;
+        #[cfg(test)]
+        tests::in_place_write_fail_point()?;
+        file.set_len(buffer.len() as u64)?;
+        file.sync_all()
+    })();
+    match result {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            let copy = copy.keep();
+            let message = format!("{err}. The new text is saved in {}", copy.display());
+            Err(io::Error::new(err.kind(), message))
+        }
+    }
+}
+
+fn write_text(file: &mut fs::File, buffer: &Buffer) -> io::Result<()> {
     for chunk in buffer.rope().chunks() {
         file.write_all(chunk.as_bytes())?;
     }
-    file.sync_all()
+    Ok(())
+}
+
+/// A new file beside a save target, removed on drop unless renamed or kept.
+struct TempFile {
+    path: PathBuf,
+    file: fs::File,
+    remove_on_drop: bool,
+}
+
+impl TempFile {
+    /// A private temp file starts readable only by its owner, so the text is
+    /// never exposed before the original's group and mode are copied.
+    fn create_beside(target: &Path, private: bool) -> io::Result<Self> {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let dir = target.parent().filter(|p| !p.as_os_str().is_empty());
+        let dir = dir.unwrap_or(Path::new("."));
+        // 48 characters leave room for the suffix within the 255-byte name limit.
+        let name: String = target
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .chars()
+            .take(48)
+            .collect();
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        if private {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        #[cfg(not(unix))]
+        let _ = private;
+        loop {
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = dir.join(format!(".{name}.{}-{n}.tern-tmp", std::process::id()));
+            match options.open(&path) {
+                Ok(file) => {
+                    return Ok(Self {
+                        path,
+                        file,
+                        remove_on_drop: true,
+                    });
+                }
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    fn rename_to(&mut self, target: &Path) -> io::Result<()> {
+        fs::rename(&self.path, target)?;
+        self.remove_on_drop = false;
+        Ok(())
+    }
+
+    fn keep(mut self) -> PathBuf {
+        self.remove_on_drop = false;
+        std::mem::take(&mut self.path)
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        if self.remove_on_drop
+            && let Err(err) = fs::remove_file(&self.path)
+        {
+            eprintln!("tern: could not remove {}: {err}", self.path.display());
+        }
+    }
+}
+
+fn warn_not_kept(what: &str, target: &Path, err: &io::Error) {
+    eprintln!(
+        "tern: could not keep the {what} of {}: {err}",
+        target.display()
+    );
 }
 
 #[cfg(unix)]
@@ -630,31 +736,97 @@ fn has_other_hard_links(_meta: &fs::Metadata) -> bool {
     false
 }
 
-/// Copies ACLs, extended attributes (Finder tags among them) and the creation
-/// date. Not `COPYFILE_METADATA`: it also copies the old mtime.
-#[cfg(target_os = "macos")]
-fn copy_macos_metadata(from: &Path, to: &Path, to_file: &fs::File, meta: &fs::Metadata) {
-    use std::ffi::CString;
-    use std::os::macos::fs::FileTimesExt as _;
-    use std::os::unix::ffi::OsStrExt as _;
+#[cfg(unix)]
+fn copy_group_and_mode(meta: &fs::Metadata, file: &fs::File, target: &Path) {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    let mut mode = meta.permissions().mode() & 0o7777;
+    if let Err(err) = std::os::unix::fs::fchown(file, None, Some(meta.gid())) {
+        warn_not_kept("group", target, &err);
+        // The new file belongs to a different group, which must not inherit the old group's access.
+        mode &= !0o070;
+    }
+    if let Err(err) = file.set_permissions(fs::Permissions::from_mode(mode)) {
+        warn_not_kept("permissions", target, &err);
+    }
+}
 
-    if let (Ok(from), Ok(to)) = (
-        CString::new(from.as_os_str().as_bytes()),
-        CString::new(to.as_os_str().as_bytes()),
-    ) {
-        unsafe {
-            libc::copyfile(
-                from.as_ptr(),
-                to.as_ptr(),
-                std::ptr::null_mut(),
-                libc::COPYFILE_ACL | libc::COPYFILE_XATTR,
-            );
+#[cfg(not(unix))]
+fn copy_group_and_mode(meta: &fs::Metadata, file: &fs::File, target: &Path) {
+    if let Err(err) = file.set_permissions(meta.permissions()) {
+        warn_not_kept("permissions", target, &err);
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod macos {
+    use std::fs;
+    use std::io;
+    use std::os::fd::AsRawFd as _;
+    use std::os::macos::fs::{FileTimesExt as _, MetadataExt as _};
+    use std::path::Path;
+
+    use super::warn_not_kept;
+
+    /// Flags that only change how Finder shows the file. Immutable and
+    /// append-only are left out because they would block the next save.
+    const KEPT_FLAGS: u32 = libc::UF_HIDDEN | libc::UF_NODUMP;
+
+    /// Copies the user flags, the creation date and the extended attributes
+    /// (Finder tags among them), and returns `target` opened for the ACL copy.
+    /// Not `COPYFILE_METADATA`: it also copies the old mtime.
+    pub(super) fn copy_attributes(
+        meta: &fs::Metadata,
+        file: &fs::File,
+        target: &Path,
+    ) -> Option<fs::File> {
+        let flags = meta.st_flags() & KEPT_FLAGS;
+        if flags != 0 && unsafe { libc::fchflags(file.as_raw_fd(), flags) } != 0 {
+            warn_not_kept("flags", target, &io::Error::last_os_error());
+        }
+        if let Ok(created) = meta.created()
+            && let Err(err) = file.set_times(fs::FileTimes::new().set_created(created))
+        {
+            warn_not_kept("creation date", target, &err);
+        }
+        let source = fs::File::open(target)
+            .inspect_err(|err| warn_not_kept("extended attributes and ACL", target, err))
+            .ok()?;
+        copy(
+            &source,
+            file,
+            libc::COPYFILE_XATTR,
+            "extended attributes",
+            target,
+        );
+        Some(source)
+    }
+
+    /// Runs after the rename, because a deny-delete entry on the temp file
+    /// would stop a failed save from removing it.
+    pub(super) fn copy_acl(source: Option<fs::File>, file: &fs::File, target: &Path) {
+        if let Some(source) = source {
+            copy(&source, file, libc::COPYFILE_ACL, "ACL", target);
         }
     }
-    if let Ok(created) = meta.created() {
-        to_file
-            .set_times(fs::FileTimes::new().set_created(created))
-            .ok();
+
+    fn copy(
+        source: &fs::File,
+        file: &fs::File,
+        flags: libc::copyfile_flags_t,
+        what: &str,
+        target: &Path,
+    ) {
+        let rc = unsafe {
+            libc::fcopyfile(
+                source.as_raw_fd(),
+                file.as_raw_fd(),
+                std::ptr::null_mut(),
+                flags,
+            )
+        };
+        if rc != 0 {
+            warn_not_kept(what, target, &io::Error::last_os_error());
+        }
     }
 }
 
