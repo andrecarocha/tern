@@ -744,4 +744,133 @@ mod tests {
         assert_eq!(reopened.title(), "note.md");
         fs::remove_dir_all(dir).ok();
     }
+
+    fn scratch_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("tern-test-{}-{name}", std::process::id()));
+        fs::remove_dir_all(&dir).ok();
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn open_append_save(path: &Path, extra: &str) {
+        let mut d = Document::open(path).unwrap();
+        d.set_selection(Selection::cursor(d.buffer().len()));
+        d.insert(extra);
+        d.save().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_through_symlink_updates_the_target_and_keeps_the_link() {
+        let dir = scratch_dir("symlink");
+        fs::create_dir(dir.join("real")).unwrap();
+        let target = dir.join("real/target.md");
+        fs::write(&target, "target").unwrap();
+        let link = dir.join("link.md");
+        std::os::unix::fs::symlink("real/target.md", &link).unwrap();
+
+        open_append_save(&link, " edited");
+
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read_to_string(&target).unwrap(), "target edited");
+        assert_eq!(fs::read_to_string(&link).unwrap(), "target edited");
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_keeps_hard_links_shared() {
+        use std::os::unix::fs::MetadataExt as _;
+        let dir = scratch_dir("hardlink");
+        let a = dir.join("a.md");
+        let b = dir.join("b.md");
+        fs::write(&a, "shared").unwrap();
+        fs::hard_link(&a, &b).unwrap();
+
+        open_append_save(&a, " via a");
+
+        assert_eq!(fs::read_to_string(&a).unwrap(), "shared via a");
+        assert_eq!(fs::read_to_string(&b).unwrap(), "shared via a");
+        assert_eq!(fs::metadata(&a).unwrap().nlink(), 2);
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_keeps_the_file_mode() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = scratch_dir("mode");
+        for mode in [0o600, 0o755] {
+            let path = dir.join(format!("{mode:o}.md"));
+            fs::write(&path, "text").unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+
+            open_append_save(&path, " more");
+
+            let after = fs::metadata(&path).unwrap().permissions().mode() & 0o7777;
+            assert_eq!(after, mode, "mode {mode:o} became {after:o}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), "text more");
+        }
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn save_keeps_xattrs_and_creation_date_and_bumps_mtime() {
+        use std::ffi::CString;
+        use std::os::macos::fs::FileTimesExt as _;
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::time::{Duration, SystemTime};
+
+        let dir = scratch_dir("xattr");
+        let path = dir.join("tagged.md");
+        fs::write(&path, "text").unwrap();
+        let c_path = CString::new(path.as_os_str().as_bytes()).unwrap();
+        let name = c"com.example.note";
+        let value = b"keep me";
+        let rc = unsafe {
+            libc::setxattr(
+                c_path.as_ptr(),
+                name.as_ptr(),
+                value.as_ptr().cast(),
+                value.len(),
+                0,
+                0,
+            )
+        };
+        assert_eq!(rc, 0, "setxattr failed: {}", io::Error::last_os_error());
+        let old = SystemTime::UNIX_EPOCH + Duration::from_secs(1_577_959_200);
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_created(old).set_modified(old))
+            .unwrap();
+
+        open_append_save(&path, " more");
+
+        let mut buf = [0u8; 64];
+        let len = unsafe {
+            libc::getxattr(
+                c_path.as_ptr(),
+                name.as_ptr(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                0,
+                0,
+            )
+        };
+        assert!(len >= 0, "xattr lost: {}", io::Error::last_os_error());
+        assert_eq!(&buf[..len as usize], value);
+        let meta = fs::metadata(&path).unwrap();
+        assert_eq!(meta.created().unwrap(), old);
+        assert!(meta.modified().unwrap() > old);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "text more");
+        fs::remove_dir_all(dir).ok();
+    }
 }
