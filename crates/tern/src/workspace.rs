@@ -7,6 +7,7 @@ use gpui::{
     App, Context, Entity, FocusHandle, Focusable, PromptLevel, Subscription, Task, Window, div,
     prelude::*, px,
 };
+use tern_core::SaveError;
 use tern_core::markdown::{self, OutlineItem, Stats};
 
 use crate::editor::{Editor, EditorEvent, ViewMode};
@@ -117,7 +118,11 @@ impl Workspace {
         let existing = doc.path().map(|p| p.to_path_buf());
 
         if let (Some(_), false) = (&existing, force_prompt) {
-            let result = self.editor.update(cx, |e, _| e.document_mut().save());
+            let result = match self.editor.update(cx, |e, _| e.document_mut().save()) {
+                Err(SaveError::ChangedOnDisk) => return self.confirm_overwrite(window, cx),
+                Err(SaveError::Io(err)) => Err(err),
+                Ok(()) => Ok(()),
+            };
             self.report_save(result, window, cx);
             let saved = !self.editor.read(cx).document().is_dirty();
             return Task::ready(saved);
@@ -146,6 +151,34 @@ impl Workspace {
                 let ok = result.is_ok();
                 this.report_save(result, window, cx);
                 ok
+            })
+            .unwrap_or(false)
+        })
+    }
+
+    /// Ask before replacing a file that another app changed since it was
+    /// opened or saved. Resolves to `true` if saved.
+    fn confirm_overwrite(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Task<bool> {
+        let message = format!(
+            "“{}” has been changed by another application.",
+            self.editor.read(cx).document().title()
+        );
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &message,
+            Some("If you overwrite it, the other application’s changes will be lost."),
+            &["Overwrite", "Cancel"],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(0) = answer.await else {
+                return false;
+            };
+            this.update_in(cx, |this, window, cx| {
+                let result = this.editor.update(cx, |e, _| e.document_mut().save_force());
+                let saved = result.is_ok();
+                this.report_save(result, window, cx);
+                saved
             })
             .unwrap_or(false)
         })

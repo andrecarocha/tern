@@ -8,7 +8,7 @@ use std::fs;
 use std::io::{self, Write as _};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 use crate::Buffer;
 use crate::history::{Edit, EditKind, History};
@@ -42,12 +42,54 @@ impl Selection {
     }
 }
 
+/// The file as this document last read or wrote it. A different stamp at
+/// save time means another app wrote the file in between.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DiskStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+impl DiskStamp {
+    fn read(path: &Path) -> io::Result<Self> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = fs::metadata(path)?;
+        Ok(Self {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            #[cfg(unix)]
+            dev: meta.dev(),
+            #[cfg(unix)]
+            ino: meta.ino(),
+        })
+    }
+}
+
+#[derive(Debug)]
+pub enum SaveError {
+    /// Another app changed the file since this document opened or saved it.
+    ChangedOnDisk,
+    Io(io::Error),
+}
+
+impl From<io::Error> for SaveError {
+    fn from(err: io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
 #[derive(Default, Debug)]
 pub struct Document {
     buffer: Buffer,
     selection: Selection,
     history: History,
     path: Option<PathBuf>,
+    disk: Option<DiskStamp>,
     /// Incremented on every content change; lets views cache derived data.
     version: u64,
     saved_version: u64,
@@ -67,16 +109,31 @@ impl Document {
 
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
         let path = path.as_ref();
+        // Stamp before reading, so a write in between reads as a conflict
+        // at save time instead of slipping through.
+        let disk = DiskStamp::read(path).ok();
         let text = fs::read_to_string(path)?;
         Ok(Self {
             path: Some(path.to_path_buf()),
+            disk,
             ..Self::from_text(&text)
         })
     }
 
+    /// Save to the document's path, unless another app changed the file
+    /// since it was opened or last saved. [`Self::save_force`] overwrites.
+    pub fn save(&mut self) -> Result<(), SaveError> {
+        if let (Some(path), Some(then)) = (&self.path, self.disk)
+            && DiskStamp::read(path).is_ok_and(|now| now != then)
+        {
+            return Err(SaveError::ChangedOnDisk);
+        }
+        Ok(self.save_force()?)
+    }
+
     /// Atomically write the document to its path (write temp file + rename),
     /// so a crash mid-save can never truncate the user's file.
-    pub fn save(&mut self) -> io::Result<()> {
+    pub fn save_force(&mut self) -> io::Result<()> {
         let path = self
             .path
             .clone()
@@ -94,12 +151,15 @@ impl Document {
         }
         fs::rename(&tmp, &path)?;
         self.saved_version = self.version;
+        self.disk = DiskStamp::read(&path).ok();
         Ok(())
     }
 
+    /// Save to `path` without the outside-change check, because the save
+    /// panel already asked before replacing a file there.
     pub fn save_as(&mut self, path: impl Into<PathBuf>) -> io::Result<()> {
         self.path = Some(path.into());
-        self.save()
+        self.save_force()
     }
 
     // ---- accessors -------------------------------------------------------
@@ -752,12 +812,22 @@ mod tests {
         fs::write(&path, "original\nadded elsewhere\n").unwrap();
         append(&mut d, "my edit\n");
 
-        assert!(d.save().is_err());
+        assert!(matches!(d.save(), Err(SaveError::ChangedOnDisk)));
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
             "original\nadded elsewhere\n"
         );
         assert!(d.is_dirty());
+
+        d.save_force().unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "original\nmy edit\n");
+        assert!(!d.is_dirty());
+        append(&mut d, "next\n");
+        d.save().unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "original\nmy edit\nnext\n"
+        );
         fs::remove_dir_all(dir).ok();
     }
 
@@ -771,7 +841,7 @@ mod tests {
         fs::rename(&other, &path).unwrap();
         append(&mut d, "mine\n");
 
-        assert!(d.save().is_err());
+        assert!(matches!(d.save(), Err(SaveError::ChangedOnDisk)));
         assert_eq!(fs::read_to_string(&path).unwrap(), "two\n");
         fs::remove_dir_all(dir).ok();
     }
