@@ -532,6 +532,91 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// `note.md` holding `text`, open in a window.
+    fn open_scratch(
+        test: &str,
+        text: &str,
+        cx: &mut TestAppContext,
+    ) -> (PathBuf, PathBuf, WindowHandle<Workspace>) {
+        let dir = std::env::temp_dir().join(format!("tern-ws-{test}-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("note.md");
+        std::fs::write(&path, text).unwrap();
+        let document = Document::open(&path).unwrap();
+        let handle = cx.add_window(|window, cx| Workspace::new(document, window, cx));
+        (dir, path, handle)
+    }
+
+    fn save(handle: WindowHandle<Workspace>, cx: &mut TestAppContext) -> Task<bool> {
+        let task = handle
+            .update(cx, |workspace, window, cx| {
+                workspace.save_document(false, window, cx)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        task
+    }
+
+    fn is_dirty(handle: WindowHandle<Workspace>, cx: &mut TestAppContext) -> bool {
+        handle
+            .read_with(cx, |workspace, cx| {
+                workspace.editor().read(cx).document().is_dirty()
+            })
+            .unwrap()
+    }
+
+    #[gpui::test]
+    async fn save_asks_before_overwriting_a_file_changed_on_disk(cx: &mut TestAppContext) {
+        let (dir, path, handle) = open_scratch("changed-on-disk", "original\n", cx);
+        std::fs::write(&path, "original\nfrom another app\n").unwrap();
+        type_text(handle, "mine ", cx);
+
+        let saved = save(handle, cx);
+        let (message, _) = cx.pending_prompt().expect("asks before overwriting");
+        assert_eq!(
+            message,
+            "“note.md” has been changed by another application."
+        );
+        cx.simulate_prompt_answer("Cancel");
+        assert!(!saved.await);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "original\nfrom another app\n"
+        );
+        assert!(is_dirty(handle, cx), "Cancel keeps the edit unsaved");
+
+        let saved = save(handle, cx);
+        cx.simulate_prompt_answer("Overwrite");
+        assert!(saved.await);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "mine original\n");
+        assert!(!is_dirty(handle, cx));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[gpui::test]
+    async fn close_stays_open_when_overwrite_is_cancelled(cx: &mut TestAppContext) {
+        let (dir, path, handle) = open_scratch("close-changed-on-disk", "original\n", cx);
+        std::fs::write(&path, "from another app\n").unwrap();
+        type_text(handle, "mine ", cx);
+
+        let outcome = confirm(handle, cx);
+        cx.simulate_prompt_answer("Save");
+        cx.run_until_parked();
+        let (message, _) = cx.pending_prompt().expect("asks before overwriting");
+        assert_eq!(
+            message,
+            "“note.md” has been changed by another application."
+        );
+        cx.simulate_prompt_answer("Cancel");
+        assert_eq!(outcome.await, CloseOutcome::Cancel);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "from another app\n"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[gpui::test]
     async fn a_second_request_while_asking_is_refused_without_a_second_sheet(
         cx: &mut TestAppContext,

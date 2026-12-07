@@ -730,6 +730,77 @@ mod tests {
         assert_eq!(d.selection(), Selection::cursor(7));
     }
 
+    /// A fresh directory holding `note.md` with `text`.
+    fn scratch(test: &str, text: &str) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("tern-{test}-{}", std::process::id()));
+        fs::remove_dir_all(&dir).ok();
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("note.md");
+        fs::write(&path, text).unwrap();
+        (dir, path)
+    }
+
+    fn append(d: &mut Document, text: &str) {
+        d.move_doc_end(false);
+        d.insert(text);
+    }
+
+    #[test]
+    fn save_refuses_to_overwrite_a_file_changed_on_disk() {
+        let (dir, path) = scratch("changed-on-disk", "original\n");
+        let mut d = Document::open(&path).unwrap();
+        fs::write(&path, "original\nadded elsewhere\n").unwrap();
+        append(&mut d, "my edit\n");
+
+        assert!(d.save().is_err());
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "original\nadded elsewhere\n"
+        );
+        assert!(d.is_dirty());
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_notices_a_same_size_file_swapped_in_by_rename() {
+        let (dir, path) = scratch("swapped-on-disk", "one\n");
+        let mut d = Document::open(&path).unwrap();
+        let other = dir.join("other.md");
+        fs::write(&other, "two\n").unwrap();
+        fs::rename(&other, &path).unwrap();
+        append(&mut d, "mine\n");
+
+        assert!(d.save().is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "two\n");
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn saving_twice_without_outside_changes_succeeds() {
+        let (dir, path) = scratch("save-twice", "a\n");
+        let mut d = Document::open(&path).unwrap();
+        append(&mut d, "b\n");
+        d.save().unwrap();
+        append(&mut d, "c\n");
+        d.save().unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "a\nb\nc\n");
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn save_as_replaces_an_existing_file_then_saves_normally() {
+        let (dir, path) = scratch("save-as-existing", "old\n");
+        let other = dir.join("other.md");
+        fs::write(&other, "someone else's file\n").unwrap();
+        let mut d = Document::open(&path).unwrap();
+        d.save_as(&other).unwrap();
+        append(&mut d, "more\n");
+        d.save().unwrap();
+        assert_eq!(fs::read_to_string(&other).unwrap(), "old\nmore\n");
+        fs::remove_dir_all(dir).ok();
+    }
+
     #[test]
     fn save_is_atomic_and_clears_dirty() {
         let dir = std::env::temp_dir().join(format!("tern-test-{}", std::process::id()));
