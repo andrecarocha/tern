@@ -17,13 +17,16 @@
 //!   or a hard break, an autolink's `<` and `>`, a reference link's brackets
 //!   and label, and a link reference definition.
 //!
+//! Documents that open with front matter are skipped and counted: HEAD
+//! had no front matter, so the whole document parses differently.
+//!
 //! This test shares `analyze`'s reading of event ranges; `shown_oracle.rs`
 //! checks the Formatted view against pulldown's strings independently.
 
 use std::ops::Range;
 
 use pulldown_cmark::{CodeBlockKind, Event, LinkType, Parser, Tag};
-use tern_core::markdown::{Style, analyze};
+use tern_core::markdown::{Style, analyze, front_matter};
 
 #[allow(dead_code)]
 #[path = "head/markdown.rs"]
@@ -242,7 +245,7 @@ fn analyze_spans_differ_from_head_only_where_intended() {
         seed ^= seed << 17;
         seed
     };
-    let (mut docs, mut changed_docs) = (0, 0);
+    let (mut docs, mut changed_docs, mut front) = (0, 0, 0);
     let mut counts = Counts::default();
     let mut unexpected = Vec::new();
     let mut examples = Vec::new();
@@ -252,6 +255,10 @@ fn analyze_spans_differ_from_head_only_where_intended() {
             .map(|_| FRAGMENTS[(next() % FRAGMENTS.len() as u64) as usize])
             .collect();
         docs += 1;
+        if front_matter(&text).is_some() {
+            front += 1;
+            continue;
+        }
         let new = analyze(&text).0;
         let old = head::highlight(&text);
         let new_styles = bytes_styles(text.len(), new.iter().map(|s| (s.range.clone(), s.style)));
@@ -274,6 +281,7 @@ fn analyze_spans_differ_from_head_only_where_intended() {
                         syntax: st.syntax,
                         list_marker: st.list_marker,
                         html: st.html,
+                        meta: false,
                     },
                 )
             }),
@@ -357,7 +365,8 @@ fn analyze_spans_differ_from_head_only_where_intended() {
          `>` {}/{}, `>` continuing a code span or inline HTML {}/0, \
          fenced-block last line {}/{}, heading {}/{}; tab-indented item markers {} now marked; \
          now syntax: escape and hard-break backslashes {}, autolink brackets {}, reference \
-         link brackets and labels {}, reference definitions {}; {} unexpected",
+         link brackets and labels {}, reference definitions {}; {} skipped for front matter; \
+         {} unexpected",
         c.quote_on,
         c.quote_off,
         c.continued_quote_on,
@@ -370,6 +379,7 @@ fn analyze_spans_differ_from_head_only_where_intended() {
         c.autolink,
         c.reference,
         c.definition,
+        front,
         unexpected.len()
     );
     if let Some(example) = examples.first() {

@@ -1125,6 +1125,8 @@ impl Editor {
             theme.heading
         } else if style.link {
             theme.link
+        } else if style.meta {
+            theme.meta
         } else if mono {
             theme.code_text
         } else if style.quote {
