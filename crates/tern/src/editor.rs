@@ -24,6 +24,7 @@ use gpui::{
 };
 use tern_core::live::{DisplayLine, LineKind, LinePlan, Live, TableRow, TaskBox};
 use tern_core::markdown::{self, Span, Structure};
+use tern_core::search::Matches;
 use tern_core::table::{Align, Inline};
 use tern_core::{Document, EditKind, Selection};
 
@@ -101,6 +102,39 @@ pub enum EditorEvent {
     Changed,
 }
 
+/// Which match a find command selects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FindStep {
+    /// The first match at or after the start of the selection, so a query
+    /// grows in place as it is typed.
+    FromSelection,
+    Next,
+    Previous,
+}
+
+/// The open find bar's query and what it found. `render` starts a background
+/// search whenever the results are not for the current query and document
+/// version.
+#[derive(Default)]
+struct Search {
+    query: String,
+    /// The latest results. They trail the query and document while a search
+    /// runs, so highlights and the count don't flicker as either changes.
+    found: Option<Found>,
+    /// The search in flight and the document version it searches.
+    running: Option<(u64, Task<()>)>,
+    /// A step asked for while the results were stale, and the document
+    /// version it was asked at. An edit since then cancels it, so a late
+    /// search never moves the selection under the user's typing.
+    pending: Option<(FindStep, u64)>,
+}
+
+struct Found {
+    query: String,
+    version: u64,
+    matches: Matches,
+}
+
 pub struct Editor {
     document: Document,
     focus_handle: FocusHandle,
@@ -119,6 +153,8 @@ pub struct Editor {
     /// Column widths keyed by `Table::content_hash`, so edits elsewhere don't
     /// force re-measuring every visible table.
     table_columns: HashMap<u64, TableWidths>,
+    /// `None` while the find bar is closed, which costs nothing per edit.
+    search: Option<Search>,
 
     scroll_y: Pixels,
     /// Measured height of each logical line at `measured_wrap_width`.
@@ -257,6 +293,41 @@ impl LaidLine {
             None => local,
         }
     }
+
+    /// One rectangle per visual row that the line-relative `range` covers.
+    /// `past_end` widens the last one to show a selection continues onto the
+    /// next line.
+    fn row_bounds(
+        &self,
+        range: Range<usize>,
+        wrap_width: Pixels,
+        past_end: bool,
+    ) -> Vec<Bounds<Pixels>> {
+        let lh = self.line_height;
+        let (Some(p0), Some(p1)) = (
+            self.wrapped
+                .position_for_index(self.display_ix(range.start), lh),
+            self.wrapped
+                .position_for_index(self.display_ix(range.end), lh),
+        ) else {
+            return Vec::new();
+        };
+        let (r0, r1) = ((p0.y / lh) as usize, (p1.y / lh) as usize);
+        (r0..=r1)
+            .filter_map(|row| {
+                let x0 = if row == r0 { p0.x } else { px(0.) };
+                let x1 = if row == r1 {
+                    p1.x + if past_end { px(6.) } else { px(0.) }
+                } else {
+                    wrap_width
+                };
+                (x1 > x0).then(|| {
+                    let origin = self.origin + point(x0, lh * row as f32);
+                    Bounds::new(origin, size(x1 - x0, lh))
+                })
+            })
+            .collect()
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -292,6 +363,7 @@ impl Editor {
             mode: ViewMode::Source,
             active_lines: 0..0,
             table_columns: HashMap::new(),
+            search: None,
             scroll_y: px(0.),
             line_heights: Vec::new(),
             measured_wrap_width: px(0.),
@@ -344,6 +416,138 @@ impl Editor {
         self.document.move_to(offset, false);
         self.scroll_to_line = Some(self.document.buffer().line_for_offset(offset));
         self.changed(cx);
+    }
+
+    // ---- find ------------------------------------------------------------
+
+    /// Search for `query`, ignoring case, and take `step` once the matches are
+    /// found. The matches follow the document until [`Self::end_find`].
+    pub fn find(&mut self, query: &str, step: Option<FindStep>, cx: &mut Context<Self>) {
+        let search = self.search.get_or_insert_default();
+        if search.query != query {
+            search.query = query.into();
+            search.running = None;
+        }
+        search.pending = None;
+        match step {
+            Some(step) => self.find_step(step, cx),
+            None => cx.notify(),
+        }
+    }
+
+    /// Select the next or previous match, as soon as the matches are current.
+    pub fn find_step(&mut self, step: FindStep, cx: &mut Context<Self>) {
+        if self.current_results().is_some() {
+            self.select_match(step, cx);
+        } else if let Some(search) = &mut self.search {
+            search.pending = Some((step, self.document.version()));
+            cx.notify();
+        }
+    }
+
+    pub fn end_find(&mut self, cx: &mut Context<Self>) {
+        if self.search.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// The find bar's count, once there is something to count.
+    pub fn find_label(&self) -> Option<String> {
+        let selection = self.document.selection().range();
+        self.shown_matches()
+            .map(|matches| matches.label(&selection))
+    }
+
+    pub fn find_count(&self) -> usize {
+        self.shown_matches().map_or(0, Matches::len)
+    }
+
+    /// Matches to draw: the latest results, unless the query is empty.
+    fn shown_matches(&self) -> Option<&Matches> {
+        let search = self.search.as_ref().filter(|s| !s.query.is_empty())?;
+        search.found.as_ref().map(|found| &found.matches)
+    }
+
+    /// The selection, when it is one of the shown matches.
+    fn current_match(&self) -> Option<Range<usize>> {
+        let selection = self.document.selection().range();
+        self.shown_matches()?.index_of(&selection)?;
+        Some(selection)
+    }
+
+    /// The results, if they are for the current query and document version.
+    fn current_results(&self) -> Option<&Matches> {
+        let search = self.search.as_ref()?;
+        let found = search.found.as_ref()?;
+        (found.query == search.query && found.version == self.document.version())
+            .then_some(&found.matches)
+    }
+
+    fn select_match(&mut self, step: FindStep, cx: &mut Context<Self>) {
+        let Some(matches) = self.current_results() else {
+            return;
+        };
+        let selection = self.document.selection().range();
+        let ix = match step {
+            FindStep::FromSelection => matches.next(selection.start),
+            FindStep::Next => matches.next(selection.end),
+            FindStep::Previous => matches.previous(selection.start),
+        };
+        if let Some(range) = ix.and_then(|ix| matches.get(ix)) {
+            self.apply(cx, |doc| {
+                doc.set_selection(Selection {
+                    anchor: range.start,
+                    head: range.end,
+                })
+            });
+        }
+    }
+
+    /// Start a background search if the results are stale and none is
+    /// running for this version.
+    fn sync_search(&mut self, cx: &mut Context<Self>) {
+        if self.current_results().is_some() {
+            return;
+        }
+        let version = self.document.version();
+        let Some(search) = &mut self.search else {
+            return;
+        };
+        if search.running.as_ref().is_some_and(|(v, _)| *v == version) {
+            return;
+        }
+        let buffer = self.document.buffer().clone();
+        let query = search.query.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let found = cx
+                .background_spawn(async move {
+                    let matches = Matches::find(&buffer, &query);
+                    Found {
+                        query,
+                        version,
+                        matches,
+                    }
+                })
+                .await;
+            this.update(cx, |editor, cx| editor.found(found, cx)).ok();
+        });
+        search.running = Some((version, task));
+    }
+
+    fn found(&mut self, found: Found, cx: &mut Context<Self>) {
+        let version = self.document.version();
+        let Some(search) = &mut self.search else {
+            return;
+        };
+        search.running = None;
+        search.found = Some(found);
+        search.pending = search.pending.filter(|&(_, at)| at == version);
+        if self.current_results().is_some()
+            && let Some((step, _)) = self.search.as_mut().and_then(|s| s.pending.take())
+        {
+            self.select_match(step, cx);
+        }
+        cx.notify();
     }
 
     // ---- state plumbing --------------------------------------------------
@@ -801,9 +1005,15 @@ impl Editor {
             line_height,
         } = self.line_font(&range);
 
-        // Build styled runs for this line, splitting at the IME marked range.
+        // Build styled runs for this line, splitting at the IME marked range
+        // and at the selected find match, whose text is dark on its solid
+        // highlight.
         let mut runs: Vec<TextRun> = Vec::new();
         let marked = self.marked_range.clone();
+        let found = self.current_match();
+        let inside = |r: &Option<Range<usize>>, w: &[usize]| {
+            r.as_ref().is_some_and(|r| w[0] >= r.start && w[1] <= r.end)
+        };
         for span in &self.highlights[first..] {
             if span.range.start >= range.end {
                 break;
@@ -811,20 +1021,20 @@ impl Editor {
             let start = span.range.start.max(range.start);
             let end = span.range.end.min(range.end);
             let mut cuts = vec![start, end];
-            if let Some(m) = &marked {
-                for b in [m.start, m.end] {
-                    if b > start && b < end {
-                        cuts.push(b);
-                    }
+            for b in marked.iter().chain(&found).flat_map(|r| [r.start, r.end]) {
+                if b > start && b < end {
+                    cuts.push(b);
                 }
             }
             cuts.sort_unstable();
             for w in cuts.windows(2) {
                 if w[1] > w[0] {
-                    let is_marked = marked
-                        .as_ref()
-                        .is_some_and(|m| w[0] >= m.start && w[1] <= m.end);
-                    runs.push(self.text_run(&span.style, heading, w[1] - w[0], is_marked));
+                    let mut run =
+                        self.text_run(&span.style, heading, w[1] - w[0], inside(&marked, w));
+                    if inside(&found, w) {
+                        run.color = self.theme.find_current_text;
+                    }
+                    runs.push(run);
                 }
             }
         }
@@ -1164,11 +1374,12 @@ impl Editor {
         }
     }
 
-    /// Quads for the selection highlight, one per visual row.
+    /// Quads for the selection highlight, one per visual row. A selected
+    /// find match is drawn by `match_quads` instead.
     fn selection_quads(&self, layout: &EditorLayout) -> Vec<PaintQuad> {
         let sel = self.document.selection().range();
         let mut quads = Vec::new();
-        if sel.is_empty() {
+        if sel.is_empty() || self.current_match().is_some() {
             return quads;
         }
         for line in &layout.lines {
@@ -1176,32 +1387,42 @@ impl Editor {
             if sel.end < line.start || sel.start > line_end {
                 continue;
             }
-            let local_start = sel.start.max(line.start) - line.start;
-            let local_end = sel.end.min(line_end) - line.start;
-            let lh = line.line_height;
-            let (Some(p0), Some(p1)) = (
-                line.wrapped
-                    .position_for_index(line.display_ix(local_start), lh),
-                line.wrapped
-                    .position_for_index(line.display_ix(local_end), lh),
-            ) else {
-                continue;
-            };
+            let local = sel.start.max(line.start) - line.start..sel.end.min(line_end) - line.start;
             let past_end = sel.end > line_end;
-            let (r0, r1) = ((p0.y / lh) as usize, (p1.y / lh) as usize);
-            for row in r0..=r1 {
-                let x0 = if row == r0 { p0.x } else { px(0.) };
-                let x1 = if row == r1 {
-                    p1.x + if past_end { px(6.) } else { px(0.) }
+            for bounds in line.row_bounds(local, layout.wrap_width, past_end) {
+                quads.push(fill(bounds, self.theme.selection));
+            }
+        }
+        quads
+    }
+
+    /// Quads behind the find matches on screen, the selected match solid.
+    /// They hug the glyphs rather than filling the line height.
+    fn match_quads(&self, layout: &EditorLayout) -> Vec<PaintQuad> {
+        let Some(matches) = self.shown_matches() else {
+            return Vec::new();
+        };
+        let current = self.current_match();
+        let mut quads = Vec::new();
+        for line in &layout.lines {
+            if matches!(line.live, Some(LiveLine::Rule | LiveLine::Grid(_))) {
+                continue;
+            }
+            let line_end = line.start + line.len;
+            for found in matches.overlapping(line.start..line_end) {
+                let color = if current.as_ref() == Some(found) {
+                    self.theme.find_current
                 } else {
-                    layout.wrap_width
+                    self.theme.find_match
                 };
-                if x1 > x0 {
-                    let origin = line.origin + point(x0, lh * row as f32);
-                    quads.push(fill(
-                        Bounds::new(origin, size(x1 - x0, lh)),
-                        self.theme.selection,
-                    ));
+                let local =
+                    found.start.max(line.start) - line.start..found.end.min(line_end) - line.start;
+                for row in line.row_bounds(local, layout.wrap_width, false) {
+                    let bounds = Bounds::new(
+                        point(row.origin.x - px(1.), row.origin.y + row.size.height * 0.1),
+                        size(row.size.width + px(2.), row.size.height * 0.8),
+                    );
+                    quads.push(fill(bounds, color).corner_radii(px(3.)));
                 }
             }
         }
@@ -1338,6 +1559,7 @@ impl EntityInputHandler for Editor {
 
 impl Render for Editor {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_search(cx);
         macro_rules! on {
             ($action:ty, |$doc:ident| $body:expr) => {
                 cx.listener(
@@ -1486,6 +1708,7 @@ impl Element for EditorElement {
         let focus_handle = editor.focus_handle.clone();
         let theme = editor.theme.clone();
         let selection_quads = editor.selection_quads(layout);
+        let match_quads = editor.match_quads(layout);
         let caret = (focus_handle.is_focused(window) && editor.cursor_visible)
             .then(|| editor.caret_position(editor.document.selection().head))
             .flatten();
@@ -1528,7 +1751,7 @@ impl Element for EditorElement {
                 }
             }
 
-            for quad in selection_quads {
+            for quad in selection_quads.into_iter().chain(match_quads) {
                 window.paint_quad(quad);
             }
 

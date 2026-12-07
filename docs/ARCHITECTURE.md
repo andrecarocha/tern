@@ -10,6 +10,7 @@ those goals.
 ┌─────────────────────────────── tern (app) ───────────────────────────────┐
 │ main.rs       app startup, menus, keybindings, opening windows           │
 │ workspace.rs  one window: titlebar, outline sidebar, status bar, saving  │
+│ find_bar.rs   find bar: query field (with IME), count, step buttons      │
 │ editor.rs     Editor view + EditorElement (layout, paint, input, IME)    │
 │               and the Formatted live preview (hidden markup, tables)     │
 │ theme.rs      colors and typography, following system light/dark        │
@@ -23,6 +24,7 @@ those goals.
 │               word stats (pulldown-cmark)                                │
 │ table.rs      GFM tables as rows of styled cells                         │
 │ live.rs       Formatted-mode policy: per-line hidden markup, table rows  │
+│ search.rs     case-insensitive find over the rope, next/previous match   │
 └──────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -135,6 +137,9 @@ table cache key.
 
 ## Threading
 
-Everything runs on the main thread today, and that's fine at current sizes.
-Highlighting and outline building are pure functions of the text, so they can
-move to GPUI's background executor once large files make it worthwhile.
+Find runs its search on GPUI's background executor, on a clone of the rope
+(cheap, because ropes share their chunks). A search that finishes after the
+document changed is thrown away and run again. Everything else runs on the
+main thread today, and that's fine at current sizes. Highlighting and outline
+building are pure functions of the text, so they can move to the background
+executor once large files make it worthwhile.

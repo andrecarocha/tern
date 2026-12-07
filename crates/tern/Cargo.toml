@@ -16,6 +16,7 @@ gpui.workspace = true
 anyhow.workspace = true
 env_logger.workspace = true
 futures.workspace = true
+unicode-segmentation.workspace = true
 url.workspace = true
 
 [dev-dependencies]

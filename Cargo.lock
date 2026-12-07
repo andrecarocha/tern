@@ -5608,6 +5608,7 @@ dependencies = [
  "futures",
  "gpui",
  "tern_core",
+ "unicode-segmentation",
  "url",
 ]
 

@@ -1,6 +1,7 @@
 //! Tern — a blazing-fast, native Markdown editor.
 
 mod editor;
+mod find_bar;
 mod theme;
 mod workspace;
 
@@ -31,7 +32,11 @@ actions!(
         SaveAs,
         CloseWindow,
         ToggleOutline,
-        ToggleView
+        ToggleView,
+        Find,
+        FindNext,
+        FindPrevious,
+        CloseFind
     ]
 );
 
@@ -279,6 +284,7 @@ fn prompt_and_open(cx: &mut App) {
 
 fn bind_keys(cx: &mut App) {
     let ed = Some("Editor");
+    let field = Some("FindBar");
     cx.bind_keys([
         // App
         KeyBinding::new("cmd-q", Quit, None),
@@ -289,6 +295,18 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-w", CloseWindow, None),
         KeyBinding::new("cmd-\\", ToggleOutline, None),
         KeyBinding::new("cmd-/", ToggleView, None),
+        KeyBinding::new("cmd-f", Find, None),
+        KeyBinding::new("cmd-g", FindNext, None),
+        KeyBinding::new("cmd-shift-g", FindPrevious, None),
+        // Find field
+        KeyBinding::new("enter", FindNext, field),
+        KeyBinding::new("shift-enter", FindPrevious, field),
+        KeyBinding::new("escape", CloseFind, field),
+        KeyBinding::new("backspace", Backspace, field),
+        KeyBinding::new("cmd-a", SelectAll, field),
+        KeyBinding::new("cmd-c", Copy, field),
+        KeyBinding::new("cmd-v", Paste, field),
+        KeyBinding::new("ctrl-cmd-space", ShowCharacterPalette, field),
         // Editing
         KeyBinding::new("backspace", Backspace, ed),
         KeyBinding::new("shift-backspace", Backspace, ed),
@@ -381,6 +399,15 @@ fn set_menus(cx: &mut App) {
                 MenuItem::action("Copy", Copy),
                 MenuItem::action("Paste", Paste),
                 MenuItem::action("Select All", SelectAll),
+                MenuItem::separator(),
+                MenuItem::submenu(Menu {
+                    name: "Find".into(),
+                    items: vec![
+                        MenuItem::action("Find…", Find),
+                        MenuItem::action("Find Next", FindNext),
+                        MenuItem::action("Find Previous", FindPrevious),
+                    ],
+                }),
             ],
         },
         Menu {
