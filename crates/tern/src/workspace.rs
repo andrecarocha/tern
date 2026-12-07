@@ -775,4 +775,97 @@ mod tests {
         assert_eq!(seen(handle, cx), (1..1, label("2 matches"), true));
         assert_eq!(text(handle, cx), "zxy and y");
     }
+
+    #[gpui::test]
+    fn moving_the_caret_before_the_search_lands_cancels_its_jump(cx: &mut TestAppContext) {
+        let (handle, mut cx) = window_on("ab ab ab", cx);
+        let cx = &mut cx;
+        cx.simulate_keystrokes("cmd-f");
+        cx.simulate_input("ab");
+        cx.simulate_keystrokes("escape");
+        assert_eq!(seen(handle, cx), (0..2, None, false));
+        // ⌘G from the text reopens the search, then → moves the caret
+        // before it lands.
+        cx.dispatch_keystroke(handle.into(), Keystroke::parse("cmd-g").unwrap());
+        cx.dispatch_keystroke(handle.into(), Keystroke::parse("right").unwrap());
+        assert_eq!(seen(handle, cx), (2..2, label("3 matches"), true));
+    }
+
+    #[gpui::test]
+    fn focusing_the_text_before_the_search_lands_cancels_its_jump(cx: &mut TestAppContext) {
+        let (handle, mut cx) = window_on("xy and y", cx);
+        let cx = &mut cx;
+        cx.simulate_keystrokes("cmd-f");
+        cx.dispatch_keystroke(handle.into(), Keystroke::parse("y").unwrap());
+        // Back to the text, caret unmoved, as a click on it would leave it.
+        handle
+            .update(cx, |workspace, window, cx| {
+                window.focus(&workspace.editor().focus_handle(cx))
+            })
+            .unwrap();
+        assert_eq!(seen(handle, cx), (0..0, label("2 matches"), true));
+        cx.simulate_input("z");
+        assert_eq!(text(handle, cx), "zxy and y");
+    }
+
+    #[gpui::test]
+    fn a_match_inside_a_grapheme_is_not_found(cx: &mut TestAppContext) {
+        let (handle, mut cx) = window_on("cafe\u{301} au lait", cx);
+        let cx = &mut cx;
+        cx.simulate_keystrokes("cmd-f");
+        cx.simulate_input("cafe");
+        assert_eq!(seen(handle, cx), (0..0, label("No matches"), true));
+        cx.simulate_keystrokes("escape");
+        cx.simulate_input("tea ");
+        assert_eq!(text(handle, cx), "tea cafe\u{301} au lait");
+    }
+
+    fn query(handle: WindowHandle<Workspace>, cx: &mut VisualTestContext) -> String {
+        handle
+            .read_with(cx, |workspace, cx| {
+                workspace.find_bar.read(cx).query().to_string()
+            })
+            .unwrap()
+    }
+
+    #[gpui::test]
+    fn select_all_and_paste_while_composing_replaces_the_query(cx: &mut TestAppContext) {
+        use gpui::{ClipboardItem, EntityInputHandler};
+        let (handle, mut cx) = window_on("abc x", cx);
+        let cx = &mut cx;
+        cx.simulate_keystrokes("cmd-f");
+        handle
+            .update(cx, |workspace, window, cx| {
+                workspace.find_bar.update(cx, |bar, cx| {
+                    bar.replace_and_mark_text_in_range(None, "にほん", None, window, cx)
+                })
+            })
+            .unwrap();
+        // Edit › Select All, then Edit › Paste, with the input method mid-word.
+        cx.dispatch_action(crate::editor::SelectAll);
+        cx.write_to_clipboard(ClipboardItem::new_string("x".into()));
+        cx.dispatch_action(crate::editor::Paste);
+        assert_eq!(seen(handle, cx), (4..5, label("1 of 1"), true));
+        assert_eq!(query(handle, cx), "x");
+    }
+
+    #[gpui::test]
+    fn committing_composed_text_searches_for_it(cx: &mut TestAppContext) {
+        use gpui::EntityInputHandler;
+        let (handle, mut cx) = window_on("ab abc", cx);
+        let cx = &mut cx;
+        cx.simulate_keystrokes("cmd-f");
+        cx.simulate_input("ab");
+        assert_eq!(seen(handle, cx), (0..2, label("1 of 2"), true));
+        handle
+            .update(cx, |workspace, window, cx| {
+                workspace.find_bar.update(cx, |bar, cx| {
+                    bar.replace_and_mark_text_in_range(None, "c", None, window, cx);
+                    bar.unmark_text(window, cx);
+                })
+            })
+            .unwrap();
+        assert_eq!(query(handle, cx), "abc");
+        assert_eq!(seen(handle, cx), (3..6, label("1 of 1"), true));
+    }
 }

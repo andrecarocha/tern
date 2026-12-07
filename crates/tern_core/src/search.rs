@@ -268,6 +268,33 @@ mod tests {
     }
 
     #[test]
+    fn matches_start_and_end_between_graphemes() {
+        // "e" plus a combining acute is one grapheme, so typing over a match
+        // never strands the accent on the new text.
+        assert_eq!(ranges("cafe\u{301} cafe cafe", "cafe"), [7..11, 12..16]);
+        assert_eq!(found("cafe\u{301}", "CAFE\u{301}"), ["cafe\u{301}"]);
+        assert_eq!(found("👍🏽 👍", "👍"), ["👍"]);
+        assert_eq!(ranges("👨\u{200d}👩\u{200d}👧", "👩"), []);
+        // Flags pair regional indicators from the start of the run: 🇺🇸 then 🇸🇸.
+        assert_eq!(ranges("🇺🇸🇸🇸 🇸🇸", "🇸🇸"), [8..16, 17..25]);
+        assert_eq!(ranges("🇺🇸🇸🇪", "🇸🇸"), []);
+        assert_eq!(ranges("a\r\nb", "\r"), []);
+        assert_eq!(ranges("a\r\nb a\r\n", "A\r\n"), [0..3, 5..8]);
+    }
+
+    #[test]
+    fn multi_char_folds_never_make_matches_overlap() {
+        // Each "İ" folds to "i" plus a combining dot, so the folded text has
+        // two matches that map back onto the same middle "İ".
+        let found = ranges("İAİAİ", "\u{307}ai");
+        assert!(!found.is_empty());
+        assert!(
+            found.windows(2).all(|w| w[0].end <= w[1].start),
+            "{found:?}"
+        );
+    }
+
+    #[test]
     fn final_sigma_matches_other_sigmas() {
         assert_eq!(found("ΟΔΟΣ οδος", "οδοσ"), ["ΟΔΟΣ", "οδος"]);
         assert_eq!(found("ΟΔΟΣ οδος", "ΟΔΟΣ"), ["ΟΔΟΣ", "οδος"]);
