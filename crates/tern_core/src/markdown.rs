@@ -788,7 +788,14 @@ pub fn outline(text: &str) -> Vec<OutlineItem> {
             }
             Event::Text(t) | Event::Code(t) => {
                 if let Some(item) = current.as_mut() {
-                    item.title.push_str(&t);
+                    // Entities like `&#10;` decode to line breaks; the sidebar
+                    // rows are fixed height, so a title must stay on one line.
+                    item.title.extend(t.chars().map(|c| match c {
+                        '\n' | '\r' | '\u{0B}' | '\u{0C}' | '\u{85}' | '\u{2028}' | '\u{2029}' => {
+                            ' '
+                        }
+                        c => c,
+                    }));
                 }
             }
             Event::End(TagEnd::Heading(_)) => {
@@ -1146,6 +1153,13 @@ mod tests {
         assert_eq!(items[1].level, 2);
         assert_eq!(items[2].title, "Setext");
         assert_eq!(&text[items[1].offset..items[1].offset + 2], "##");
+    }
+
+    #[test]
+    fn outline_titles_stay_on_one_line() {
+        let items = outline("# a&#10;b&#13;c\n\n## d&#x2028;e\n");
+        assert_eq!(items[0].title, "a b c");
+        assert_eq!(items[1].title, "d e");
     }
 
     #[test]
