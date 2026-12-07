@@ -4,8 +4,8 @@
 use std::path::PathBuf;
 
 use gpui::{
-    App, Context, Entity, FocusHandle, Focusable, PromptLevel, Subscription, Task, Window, div,
-    prelude::*, px,
+    App, Context, Entity, FocusHandle, Focusable, PromptButton, PromptLevel, Subscription, Task,
+    Window, div, prelude::*, px,
 };
 use tern_core::markdown::{self, OutlineItem, Stats};
 
@@ -164,7 +164,7 @@ impl Workspace {
                 PromptLevel::Critical,
                 "The document could not be saved.",
                 Some(&err.to_string()),
-                &["OK"],
+                &[PromptButton::ok("OK")],
                 cx,
             );
             cx.spawn(async move |_, _| answer.await.ok()).detach();

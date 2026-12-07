@@ -13,8 +13,8 @@ use futures::StreamExt;
 use futures::channel::mpsc;
 use gpui::{
     App, Application, AsyncApp, Bounds, Focusable, KeyBinding, Menu, MenuItem, PathPromptOptions,
-    PromptLevel, SystemMenuType, TitlebarOptions, WindowBounds, WindowHandle, WindowId,
-    WindowOptions, actions, point, prelude::*, px, size,
+    PromptButton, PromptLevel, SystemMenuType, TitlebarOptions, WindowBounds, WindowHandle,
+    WindowId, WindowOptions, actions, point, prelude::*, px, size,
 };
 use tern_core::Document;
 
@@ -96,7 +96,11 @@ fn register_app_actions(cx: &mut App) {
     cx.on_action(|_: &Open, cx| prompt_and_open(cx));
     // A menu action runs inside an update of the active window, and the
     // prompt needs to update that same window, so it waits for the next turn.
-    cx.on_action(|_: &About, cx| cx.defer(show_about));
+    let about_showing = Rc::new(Cell::new(false));
+    cx.on_action(move |_: &About, cx| {
+        let showing = about_showing.clone();
+        cx.defer(move |cx| show_about(showing, cx));
+    });
     cx.on_action(|_: &Hide, cx| cx.hide());
     cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
     cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
@@ -193,8 +197,8 @@ fn open_untitled(cx: &mut App) {
     }
 }
 
-/// A window to show an app-level prompt on: the active Tern window, else the
-/// most recent one, opening an untitled window if none exists.
+/// A window to show an app-level prompt on: the active Tern window, else any
+/// other Tern window, opening an untitled window if none exists.
 fn host_window(cx: &mut App) -> Option<WindowHandle<Workspace>> {
     if workspaces(cx).next().is_none() {
         open_untitled(cx);
@@ -204,7 +208,10 @@ fn host_window(cx: &mut App) -> Option<WindowHandle<Workspace>> {
         .or_else(|| workspaces(cx).last())
 }
 
-fn show_about(cx: &mut App) {
+fn show_about(showing: Rc<Cell<bool>>, cx: &mut App) {
+    if showing.get() {
+        return;
+    }
     let Some(host) = host_window(cx) else {
         return;
     };
@@ -213,8 +220,19 @@ fn show_about(cx: &mut App) {
         env!("CARGO_PKG_VERSION")
     );
     host.update(cx, |_, window, cx| {
-        let answer = window.prompt(PromptLevel::Info, "Tern", Some(&detail), &["OK"], cx);
-        cx.spawn(async move |_, _| answer.await.ok()).detach();
+        let answer = window.prompt(
+            PromptLevel::Info,
+            "Tern",
+            Some(&detail),
+            &[PromptButton::ok("OK")],
+            cx,
+        );
+        showing.set(true);
+        cx.spawn(async move |_, _| {
+            answer.await.ok();
+            showing.set(false);
+        })
+        .detach();
     })
     .ok();
 }
@@ -254,7 +272,13 @@ fn open_paths(paths: impl IntoIterator<Item = PathBuf>, cx: &mut App) {
         return;
     };
     host.update(cx, |_, window, cx| {
-        let answer = window.prompt(PromptLevel::Critical, &message, Some(&detail), &["OK"], cx);
+        let answer = window.prompt(
+            PromptLevel::Critical,
+            &message,
+            Some(&detail),
+            &[PromptButton::ok("OK")],
+            cx,
+        );
         cx.spawn(async move |_, _| answer.await.ok()).detach();
     })
     .ok();
@@ -464,6 +488,7 @@ fn menus() -> Vec<Menu> {
         Menu {
             name: "Window".into(),
             items: vec![
+                MenuItem::separator(),
                 MenuItem::action("Minimize", Minimize),
                 MenuItem::action("Zoom", Zoom),
             ],
@@ -721,7 +746,10 @@ mod tests {
                     "Quit Tern cmd-q",
                 ]
             );
-            assert_eq!(rendered_menu("Window", cx), ["Minimize cmd-m", "Zoom"]);
+            assert_eq!(
+                rendered_menu("Window", cx),
+                ["---", "Minimize cmd-m", "Zoom"]
+            );
             assert_eq!(rendered_menu("Help", cx), ["Tern Help"]);
             let titles: Vec<_> = menus().iter().map(|menu| menu.name.to_string()).collect();
             assert_eq!(
