@@ -1,0 +1,47 @@
+# Crash recovery: autosave and restore
+
+Tern writes each window's unsaved text to a recovery folder about 2 seconds after an edit, and again when the app quits. The next launch reopens every snapshot as an unsaved window bound to its file (or Untitled) and shows one alert. The user's file stays unchanged until they save.
+
+## Sub-features
+
+- An edit is snapshotted within 2 s. Steady typing still snapshots every 2 s, because later keystrokes don't restart the timer.
+- A crash or force quit (SIGKILL) loses at most the last 2 s of typing.
+- A quit AppKit starts itself (Dock menu Quit, logout, `NSRunningApplication.terminate`) writes a final snapshot of every unsaved window. It doesn't prompt yet, which is a known gap (see `app-lifecycle.md`).
+- At launch, one unsaved window per snapshot, then one alert: "Tern recovered unsaved changes to “doc.md”." or "… to N documents."
+- Opening a recovered file (Finder or the command line) activates its recovered window instead of opening a second one.
+- ⌘S, Save As, Don't Save, and closing the window remove that window's snapshot. ⌘Q with Don't Save leaves the folder empty.
+
+## How to get to it (user POV)
+
+Type, then lose the app without saving (crash, force quit, power loss, Dock Quit). Launch Tern again.
+
+## Driving it with tern-drive
+
+`tern-drive` sets `TERN_RECOVERY_DIR=$RUN/recovery`, so this never touches the real folder.
+
+```sh
+$D launch                      # file-backed window on $RUN/doc.md
+$D type "file edit "           # unsaved
+$D key n cmd && $D type "untitled edit"
+sleep 3 && $D snapshots        # two .tern-recovery files
+shasum $RUN/doc.md             # the file on disk, before
+$D crash                       # SIGKILL: no quit handler runs
+$D relaunch                    # same doc.md, same recovery folder
+$D shot recovered              # alert over the frontmost recovered window
+shasum $RUN/doc.md             # unchanged
+```
+
+Return dismisses the alert without typing into the editor. The restored windows sit on top of each other, so capture the one behind with `screencapture -x -o -l <window id from winid>`. ⌘W on the Untitled window, then `$D click 550 437` (Don't Save on a 1100×780 window), removes its snapshot. ⌘S in the file-backed window writes the edit (`$D text`) and empties the folder (`$D snapshots`). For ⌘Q, Don't Save quits and leaves the folder empty.
+
+For the AppKit quit, type, then send `terminate` to your own PID only, within 2 s so the timer can't be what wrote the snapshot:
+
+```sh
+osascript -l JavaScript -e "ObjC.import('AppKit'); \$.NSRunningApplication.runningApplicationWithProcessIdentifier($(cat $RUN/tern.pid)).terminate"
+```
+
+## Gotchas
+
+- `$D stop` sends SIGTERM, which also skips the quit handlers, so unsaved edits stay in `$RUN/recovery`. `launch` clears that folder; `relaunch` keeps it.
+- The alert shows after the launch paths open, on the frontmost window. `winid` lists it as a narrow window (410×304 on macOS 26).
+- A restored window reuses its snapshot file and isn't rewritten until the next edit, so the file's mtime stays at the crashed session's last write.
+- Two Tern processes on one recovery folder aren't handled: the second launch would reopen the first's live snapshots. `tern-drive` gives each run its own folder.

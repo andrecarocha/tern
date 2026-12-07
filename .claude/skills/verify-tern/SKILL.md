@@ -31,6 +31,8 @@ The file is **copied** to `$RUN/doc.md` before opening, so typing and ⌘S never
 
 `$RUN` defaults to `target/verify-tern/current`. Set `TERN_VERIFY_RUN=target/verify-tern/<name>` to keep separate evidence sets or run a second instance.
 
+Tern snapshots unsaved text to a recovery folder and restores it at the next launch. `launch` and `relaunch` point that folder at `$RUN/recovery` through `TERN_RECOVERY_DIR`, so they never read or write the real `~/Library/Application Support/Tern/Recovery`. Any other way of starting Tern (the bundle through `open`, `cargo run`) uses the real folder unless you pass the variable yourself; for `open`, that means `open --env TERN_RECOVERY_DIR=…`. `launch` empties `$RUN/recovery` first, so a fresh launch never restores an earlier run's edits. `relaunch` keeps both `doc.md` and the folder.
+
 ## Doctor
 
 ```sh
@@ -52,6 +54,9 @@ All coordinates are **points relative to the window's top-left corner**, which i
 | `$D type <text>` | Types literal text. |
 | `$D shot <name>` | Captures the window only to `$RUN/<name>.png` and prints the path. Read the PNG to judge it. |
 | `$D text` | Prints `$RUN/doc.md`. Press `$D key s cmd` first, so it shows what Tern saved. |
+| `$D crash` | Kills the recorded PID with SIGKILL, so no quit handler runs, as in a crash or force quit. |
+| `$D relaunch` | Starts Tern again on the existing `$RUN/doc.md` and recovery folder, without copying the file. |
+| `$D snapshots` | Lists the recovery folder: one `<id>.tern-recovery` file per unsaved document. |
 
 Stable landmarks (window points, default size, outline visible):
 
