@@ -651,6 +651,39 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn save_while_the_overwrite_alert_is_up_shows_no_second_alert(cx: &mut TestAppContext) {
+        let (dir, path, handle) = open_scratch("save-during-overwrite", "original\n", cx);
+        std::fs::write(&path, "from another app\n").unwrap();
+        type_text(handle, "mine ", cx);
+
+        let first = save(handle, cx);
+        let second = save(handle, cx);
+        cx.simulate_prompt_answer("Overwrite");
+        cx.run_until_parked();
+        assert!(!cx.has_pending_prompt(), "a second alert was queued");
+        assert!(first.await);
+        assert!(!second.await);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "mine original\n");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[gpui::test]
+    async fn close_while_the_overwrite_alert_is_up_is_refused(cx: &mut TestAppContext) {
+        let (dir, path, handle) = open_scratch("close-during-overwrite", "original\n", cx);
+        std::fs::write(&path, "from another app\n").unwrap();
+        type_text(handle, "mine ", cx);
+
+        let saved = save(handle, cx);
+        let close = confirm(handle, cx);
+        cx.simulate_prompt_answer("Overwrite");
+        cx.run_until_parked();
+        assert!(!cx.has_pending_prompt(), "a close prompt was queued");
+        assert!(saved.await);
+        assert_eq!(close.await, CloseOutcome::Cancel);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[gpui::test]
     async fn a_second_request_while_asking_is_refused_without_a_second_sheet(
         cx: &mut TestAppContext,
     ) {
