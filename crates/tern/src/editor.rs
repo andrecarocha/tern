@@ -283,6 +283,12 @@ struct EditorLayout {
     first_line_ix: usize,
 }
 
+#[derive(Debug, PartialEq)]
+struct SelectionLook {
+    caret: bool,
+    color: Hsla,
+}
+
 impl EventEmitter<EditorEvent> for Editor {}
 
 impl Editor {
@@ -1193,6 +1199,22 @@ impl Editor {
         }
     }
 
+    /// The caret shows only with the keyboard and no selection. The selection
+    /// grays out without the keyboard, like other macOS text views.
+    fn selection_look(&self, window: &Window) -> SelectionLook {
+        let has_keyboard = window.is_window_active() && self.focus_handle.is_focused(window);
+        SelectionLook {
+            caret: has_keyboard
+                && self.cursor_visible
+                && self.document.selection().range().is_empty(),
+            color: if has_keyboard {
+                self.theme.selection
+            } else {
+                self.theme.selection_inactive
+            },
+        }
+    }
+
     /// Quads for the selection highlight, one per visual row.
     fn selection_quads(&self, layout: &EditorLayout, color: Hsla) -> Vec<PaintQuad> {
         let sel = self.document.selection().range();
@@ -1511,16 +1533,11 @@ impl Element for EditorElement {
         let editor = self.editor.read(cx);
         let focus_handle = editor.focus_handle.clone();
         let theme = editor.theme.clone();
-        let has_keyboard = window.is_window_active() && focus_handle.is_focused(window);
-        let selection_color = if has_keyboard {
-            theme.selection
-        } else {
-            theme.selection_inactive
-        };
-        let selection_quads = editor.selection_quads(layout, selection_color);
-        let selection = editor.document.selection();
-        let caret = (has_keyboard && editor.cursor_visible && selection.range().is_empty())
-            .then(|| editor.caret_position(selection.head))
+        let look = editor.selection_look(window);
+        let selection_quads = editor.selection_quads(layout, look.color);
+        let caret = look
+            .caret
+            .then(|| editor.caret_position(editor.document.selection().head))
             .flatten();
 
         window.handle_input(
@@ -1668,6 +1685,10 @@ mod tests {
     use super::*;
     use crate::workspace::Workspace;
 
+    fn look(editor: &Entity<Editor>, cx: &mut VisualTestContext) -> SelectionLook {
+        cx.update(|window, cx| editor.read(cx).selection_look(window))
+    }
+
     fn redraws_over_blinks(
         editor: &Entity<Editor>,
         blinks: u32,
@@ -1692,6 +1713,14 @@ mod tests {
             window.focus(&editor.focus_handle(cx));
         });
         cx.run_until_parked();
+        let theme = editor.read_with(cx, |editor, _| editor.theme.clone());
+        assert_eq!(
+            look(&editor, cx),
+            SelectionLook {
+                caret: true,
+                color: theme.selection
+            }
+        );
         assert!(
             redraws_over_blinks(&editor, 4, cx) >= 4,
             "focused window blinks"
@@ -1703,7 +1732,14 @@ mod tests {
             0,
             "background window stays idle"
         );
-        assert!(editor.read_with(cx, |editor, _| editor.cursor_visible));
+        assert_eq!(
+            look(&editor, cx),
+            SelectionLook {
+                caret: false,
+                color: theme.selection_inactive
+            },
+            "background window hides the caret and grays the selection"
+        );
 
         cx.update(|window, _| window.activate_window());
         cx.run_until_parked();
@@ -1730,6 +1766,15 @@ mod tests {
         });
         cx.run_until_parked();
         assert_eq!(redraws_over_blinks(&editor, 4, cx), 0);
+        let theme = editor.read_with(cx, |editor, _| editor.theme.clone());
+        assert_eq!(
+            look(&editor, cx),
+            SelectionLook {
+                caret: false,
+                color: theme.selection
+            },
+            "no caret next to a selection"
+        );
     }
 
     #[gpui::test]
@@ -1745,5 +1790,13 @@ mod tests {
         cx.update(|window, _| window.blur());
         cx.run_until_parked();
         assert_eq!(redraws_over_blinks(&editor, 4, cx), 0);
+        let theme = editor.read_with(cx, |editor, _| editor.theme.clone());
+        assert_eq!(
+            look(&editor, cx),
+            SelectionLook {
+                caret: false,
+                color: theme.selection_inactive
+            }
+        );
     }
 }
