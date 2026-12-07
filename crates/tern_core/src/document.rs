@@ -55,19 +55,29 @@ struct DiskStamp {
 }
 
 impl DiskStamp {
-    fn read(path: &Path) -> io::Result<Self> {
+    fn of(meta: &fs::Metadata) -> Self {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt as _;
-        let meta = fs::metadata(path)?;
-        Ok(Self {
+        Self {
             len: meta.len(),
             modified: meta.modified().ok(),
             #[cfg(unix)]
             dev: meta.dev(),
             #[cfg(unix)]
             ino: meta.ino(),
-        })
+        }
     }
+
+    fn read(path: &Path) -> io::Result<Self> {
+        fs::metadata(path).map(|meta| Self::of(&meta))
+    }
+}
+
+/// The document written to a temp file beside `path`, ready to replace it.
+struct Staged {
+    tmp: PathBuf,
+    path: PathBuf,
+    stamp: DiskStamp,
 }
 
 #[derive(Debug)]
@@ -123,17 +133,25 @@ impl Document {
     /// Save to the document's path, unless another app changed the file
     /// since it was opened or last saved. [`Self::save_force`] overwrites.
     pub fn save(&mut self) -> Result<(), SaveError> {
-        if let (Some(path), Some(then)) = (&self.path, self.disk)
-            && DiskStamp::read(path).is_ok_and(|now| now != then)
+        let staged = self.stage()?;
+        if self
+            .disk
+            .is_some_and(|then| DiskStamp::read(&staged.path).is_ok_and(|now| now != then))
         {
+            fs::remove_file(&staged.tmp).ok();
             return Err(SaveError::ChangedOnDisk);
         }
-        Ok(self.save_force()?)
+        Ok(self.commit(staged)?)
     }
 
     /// Atomically write the document to its path (write temp file + rename),
     /// so a crash mid-save can never truncate the user's file.
     pub fn save_force(&mut self) -> io::Result<()> {
+        let staged = self.stage()?;
+        self.commit(staged)
+    }
+
+    fn stage(&self) -> io::Result<Staged> {
         let path = self
             .path
             .clone()
@@ -142,16 +160,21 @@ impl Document {
         let dir = dir.unwrap_or(Path::new("."));
         let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("doc");
         let tmp = dir.join(format!(".{file_name}.tern-tmp"));
-        {
-            let mut file = fs::File::create(&tmp)?;
-            for chunk in self.buffer.rope().chunks() {
-                file.write_all(chunk.as_bytes())?;
-            }
-            file.sync_all()?;
+        let mut file = fs::File::create(&tmp)?;
+        for chunk in self.buffer.rope().chunks() {
+            file.write_all(chunk.as_bytes())?;
         }
-        fs::rename(&tmp, &path)?;
+        file.sync_all()?;
+        // Stamp our own write. A stat of `path` after the rename could pick
+        // up another app's write instead.
+        let stamp = DiskStamp::of(&file.metadata()?);
+        Ok(Staged { tmp, path, stamp })
+    }
+
+    fn commit(&mut self, staged: Staged) -> io::Result<()> {
+        fs::rename(&staged.tmp, &staged.path)?;
         self.saved_version = self.version;
-        self.disk = DiskStamp::read(&path).ok();
+        self.disk = Some(staged.stamp);
         Ok(())
     }
 
