@@ -817,6 +817,7 @@ mod tests {
             fs::read_to_string(&path).unwrap(),
             "original\nadded elsewhere\n"
         );
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "no temp file left");
         assert!(d.is_dirty());
 
         d.save_force().unwrap();
@@ -836,13 +837,35 @@ mod tests {
     fn save_notices_a_same_size_file_swapped_in_by_rename() {
         let (dir, path) = scratch("swapped-on-disk", "one\n");
         let mut d = Document::open(&path).unwrap();
+        let opened = fs::metadata(&path).unwrap().modified().unwrap();
         let other = dir.join("other.md");
         fs::write(&other, "two\n").unwrap();
+        let file = fs::File::options().write(true).open(&other).unwrap();
+        file.set_modified(opened).unwrap();
+        drop(file);
         fs::rename(&other, &path).unwrap();
         append(&mut d, "mine\n");
 
         assert!(matches!(d.save(), Err(SaveError::ChangedOnDisk)));
         assert_eq!(fs::read_to_string(&path).unwrap(), "two\n");
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn save_notices_a_same_size_write_in_place() {
+        let (dir, path) = scratch("rewritten-in-place", "teh cat\n");
+        let mut d = Document::open(&path).unwrap();
+        let opened = fs::metadata(&path).unwrap().modified().unwrap();
+        let mut file = fs::File::options().write(true).open(&path).unwrap();
+        file.write_all(b"the").unwrap();
+        // A write one second later, without depending on the clock's resolution.
+        file.set_modified(opened + std::time::Duration::from_secs(1))
+            .unwrap();
+        drop(file);
+        append(&mut d, "mine\n");
+
+        assert!(matches!(d.save(), Err(SaveError::ChangedOnDisk)));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "the cat\n");
         fs::remove_dir_all(dir).ok();
     }
 
