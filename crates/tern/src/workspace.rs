@@ -11,7 +11,9 @@ use tern_core::markdown::{self, OutlineItem, Stats};
 
 use crate::editor::{Editor, EditorEvent, ViewMode};
 use crate::theme::{Theme, fonts};
-use crate::{CloseWindow, Save, SaveAs, ToggleOutline, ToggleView};
+use crate::{
+    CloseWindow, Minimize, Save, SaveAs, ToggleFullScreen, ToggleOutline, ToggleView, Zoom,
+};
 
 const TITLEBAR_HEIGHT: f32 = 38.;
 const SIDEBAR_WIDTH: f32 = 232.;
@@ -431,6 +433,9 @@ impl Render for Workspace {
                 };
                 this.set_view_mode(mode, window, cx);
             }))
+            .on_action(|_: &Minimize, window, _| window.minimize_window())
+            .on_action(|_: &Zoom, window, _| window.zoom_window())
+            .on_action(|_: &ToggleFullScreen, window, _| window.toggle_fullscreen())
             .child(self.render_titlebar(cx))
             .child(
                 div()
