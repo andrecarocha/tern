@@ -1140,6 +1140,52 @@ mod tests {
         assert_eq!(&text[items[1].offset..items[1].offset + 2], "##");
     }
 
+    const FRONT: &str = "---\ntitle: Hello\ntags: [a, b]\n---\n\n# Real heading\n\nBody text.\n";
+
+    #[test]
+    fn front_matter_is_not_a_heading() {
+        let titles: Vec<_> = outline(FRONT).into_iter().map(|i| i.title).collect();
+        assert_eq!(titles, ["Real heading"]);
+        assert_eq!(style_at(&highlight(FRONT), 5).heading, 0);
+        assert!(analyze(FRONT).1.rules.is_empty());
+    }
+
+    #[test]
+    fn front_matter_is_not_counted_as_words() {
+        assert_eq!(stats(FRONT).words, 4);
+        assert_eq!(stats("---\ntitle: Hello\n---").words, 0);
+    }
+
+    #[test]
+    fn front_matter_with_crlf_endings() {
+        let text = FRONT.replace('\n', "\r\n");
+        let items = outline(&text);
+        assert_eq!(items.len(), 1);
+        assert_eq!(&text[items[0].offset..items[0].offset + 6], "# Real");
+        assert_eq!(stats(&text).words, 4);
+    }
+
+    #[test]
+    fn dashes_after_the_first_byte_are_not_front_matter() {
+        let text = "intro\n\n---\ntitle: x\n---\n";
+        assert_eq!(analyze(text).1.rules, [7]);
+        assert_eq!(outline(text)[0].title, "title: x");
+        let indented = " ---\ntitle: x\n---\n";
+        assert_eq!(analyze(indented).1.rules, [1]);
+    }
+
+    #[test]
+    fn unterminated_front_matter_stays_markdown() {
+        let text = "---\ntitle: x\n";
+        assert_eq!(analyze(text).1.rules, [0]);
+        assert_eq!(stats(text).words, 2);
+    }
+
+    #[test]
+    fn multi_line_setext_title_keeps_the_line_break_as_a_space() {
+        assert_eq!(outline("Foo\nbar\n===\n")[0].title, "Foo bar");
+    }
+
     #[test]
     fn word_stats() {
         let s = stats("Hello, world! It's fast.");
