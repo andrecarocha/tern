@@ -37,7 +37,8 @@ issue if you want to discuss priorities.
 - [ ] Folder sidebar (open a directory of notes)
 - [ ] Quick open (⌘P) with fuzzy search
 - [ ] Reload when the file changes on disk; conflict handling
-- [ ] Autosave and session restore
+- [x] Autosave unsaved work and restore it after a crash
+- [ ] Session restore (reopen clean windows and scroll positions)
 - [ ] Tabs, or native macOS window tabbing
 - [ ] Recent files
 

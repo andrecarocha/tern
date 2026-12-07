@@ -33,7 +33,9 @@ There's no web view or Electron.
   that follow the system, IME and emoji-picker support, and Mac keybindings
   (⌥ word motion, ⌘ line motion, Emacs-style ⌃A/⌃E).
 - **Safe saves.** Files are written atomically, and Tern asks before discarding
-  unsaved changes when you close a window or quit.
+  unsaved changes when you close a window or quit. Unsaved text is also
+  snapshotted every couple of seconds, so after a crash Tern reopens it at
+  the next launch.
 
 ## Building
 

@@ -23,6 +23,7 @@ those goals.
 │               word stats (pulldown-cmark)                                │
 │ table.rs      GFM tables as rows of styled cells                         │
 │ live.rs       Formatted-mode policy: per-line hidden markup, table rows  │
+│ recovery.rs   snapshots of unsaved documents for crash recovery          │
 └──────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -131,10 +132,26 @@ table cache key.
   update, so no edit can land between them. Any Cancel aborts the whole quit.
 - **Known gap.** GPUI doesn't implement `applicationShouldTerminate:`, so a
   quit that AppKit starts itself (Dock menu Quit, logging out) skips the
-  prompt.
+  prompt. The quit flush below still keeps the unsaved text.
+- **Crash recovery.** Each window owns a `RecoverySlot` in the recovery
+  folder (`~/Library/Application Support/Tern/Recovery`, or
+  `TERN_RECOVERY_DIR`). About 2 s after an edit, the window clones its rope
+  (O(1)) and writes a snapshot on the background executor. Later keystrokes
+  don't restart that timer, so steady typing is still covered. Each window
+  also writes synchronously from `on_app_quit`, which runs before gpui drops
+  the windows. A successful save discards the snapshot. Don't Save discards
+  it only when it takes effect: when the window closes, or at the end of
+  `settle_unsaved` just before the quit, so a cancelled ⌘Q keeps every
+  window covered. Each slot keeps a floor, the highest version written or
+  discarded, and a write lands only above it. The rename and the unlink take
+  the same lock, so a background write that finishes late can never bring
+  back text the user saved or discarded. At launch, `reopen` shows every
+  snapshot in a dirty window before the launch paths open, so opening a
+  recovered file activates its recovered window. One alert follows.
 
 ## Threading
 
-Everything runs on the main thread today, and that's fine at current sizes.
+Everything except recovery snapshot writes runs on the main thread today,
+and that's fine at current sizes.
 Highlighting and outline building are pure functions of the text, so they can
 move to GPUI's background executor once large files make it worthwhile.
