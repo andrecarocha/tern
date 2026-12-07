@@ -555,6 +555,15 @@ mod tests {
     }
 
     #[test]
+    fn front_matter_after_a_byte_order_mark_collapses() {
+        let plan = plan_of("\u{feff}---\ntitle: Hello\n---\n\nText\n");
+        let kind = |ix| plan.line(ix, &NONE_ACTIVE).map(|l| l.kind);
+        assert_eq!(kind(0), Some(LineKind::Collapsed));
+        assert_eq!(kind(1), None);
+        assert_eq!(kind(2), Some(LineKind::Collapsed));
+    }
+
+    #[test]
     fn front_matter_only_document() {
         let plan = plan_of("---\ntitle: Hello\n---");
         let kind = |ix| plan.line(ix, &NONE_ACTIVE).map(|l| l.kind);

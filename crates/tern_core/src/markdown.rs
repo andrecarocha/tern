@@ -1,10 +1,10 @@
 //! Markdown analysis: syntax highlighting spans, document outline, stats.
 //!
-//! Highlighting runs pulldown-cmark over the whole document and flattens the
-//! nested element ranges into a contiguous list of styled runs. pulldown-cmark
-//! parses hundreds of MB/s, so a full re-parse per edit is well under a
-//! millisecond for typical notes. Incremental (block-level) re-highlighting is
-//! on the roadmap for very large files.
+//! Highlighting runs pulldown-cmark over the document after any leading front
+//! matter and flattens the nested element ranges into a contiguous list of
+//! styled runs. pulldown-cmark parses hundreds of MB/s, so a full re-parse
+//! per edit is well under a millisecond for typical notes. Incremental
+//! (block-level) re-highlighting is on the roadmap for very large files.
 
 use std::borrow::Cow;
 use std::ops::Range;
@@ -71,9 +71,10 @@ fn options() -> Options {
 
 /// The YAML front matter block at the start of `text`, from its opening
 /// `---` to the end of its closing `---` or `...` line, before the line
-/// break. Follows pulldown-cmark's metadata block rules, but only at byte 0:
-/// its own option also takes `---` blocks later in a document, which would
-/// turn a rule followed by a setext heading into metadata.
+/// break. Follows pulldown-cmark's metadata block rules, but only at byte 0
+/// or right after a byte order mark, which the range then includes: its own
+/// option also takes `---` blocks later in a document, which would turn a
+/// rule followed by a setext heading into metadata.
 pub fn front_matter(text: &str) -> Option<Range<usize>> {
     let bytes = text.as_bytes();
     let run = |at: usize, c: u8| bytes[at..].iter().take_while(|&&b| b == c).count();
@@ -91,10 +92,15 @@ pub fn front_matter(text: &str) -> Option<Range<usize>> {
         let end = at + 3 + run(at + 3, b' ');
         eol(end).then_some(end)
     };
-    if run(0, b'-') != 3 || !bytes[3..next_line(3)].iter().all(u8::is_ascii_whitespace) {
+    let open = if text.starts_with('\u{feff}') { 3 } else { 0 };
+    if run(open, b'-') != 3
+        || !bytes[open + 3..next_line(open + 3)]
+            .iter()
+            .all(u8::is_ascii_whitespace)
+    {
         return None;
     }
-    let mut at = next_line(3);
+    let mut at = next_line(open + 3);
     let blank = bytes[at..]
         .iter()
         .take_while(|&&b| matches!(b, b' ' | b'\t' | 0x0b | 0x0c))
@@ -858,7 +864,7 @@ pub fn outline(text: &str) -> Vec<OutlineItem> {
                     offset: body + range.start,
                 });
             }
-            Event::SoftBreak => {
+            Event::SoftBreak | Event::HardBreak => {
                 if let Some(item) = current.as_mut() {
                     item.title.push(' ');
                 }
@@ -1271,8 +1277,25 @@ mod tests {
     }
 
     #[test]
+    fn front_matter_after_a_byte_order_mark() {
+        let text = format!("\u{feff}{FRONT}");
+        assert_eq!(front_matter(&text), Some(0..36));
+        let titles: Vec<_> = outline(&text).into_iter().map(|i| i.title).collect();
+        assert_eq!(titles, ["Real heading"]);
+        assert_eq!(stats(&text).words, 4);
+        let (spans, structure) = analyze(&text);
+        let fence = style_at(&spans, 3);
+        assert!(fence.syntax && fence.code_block);
+        assert!(style_at(&spans, 7).meta);
+        assert_eq!(structure.blocks[0], 0..36);
+        assert!(structure.rules.is_empty());
+    }
+
+    #[test]
     fn multi_line_setext_title_keeps_the_line_break_as_a_space() {
-        assert_eq!(outline("Foo\nbar\n===\n")[0].title, "Foo bar");
+        for text in ["Foo\nbar\n===\n", "Foo  \nbar\n===\n", "Foo\\\nbar\n===\n"] {
+            assert_eq!(outline(text)[0].title, "Foo bar", "{text:?}");
+        }
     }
 
     #[test]
