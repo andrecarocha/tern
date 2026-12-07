@@ -38,6 +38,9 @@ pub struct Workspace {
     /// A save-changes prompt is showing; further close requests are refused
     /// instead of stacking a second sheet.
     close_prompt_open: bool,
+    /// The overwrite alert is showing; saves and close requests are refused
+    /// instead of stacking a second sheet.
+    overwrite_prompt_open: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -75,6 +78,7 @@ impl Workspace {
             stats: Stats::default(),
             analyzed_version: None,
             close_prompt_open: false,
+            overwrite_prompt_open: false,
             _subscriptions: subscriptions,
         };
         this.refresh(window, cx);
@@ -114,6 +118,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<bool> {
+        if self.overwrite_prompt_open {
+            return Task::ready(false);
+        }
         let doc = self.editor.read(cx).document();
         let existing = doc.path().map(|p| p.to_path_buf());
 
@@ -163,18 +170,23 @@ impl Workspace {
             "“{}” has been changed by another application.",
             self.editor.read(cx).document().title()
         );
+        self.overwrite_prompt_open = true;
+        // Cancel first leaves no default button, so Return cannot destroy
+        // the other app's changes.
         let answer = window.prompt(
             PromptLevel::Warning,
             &message,
             Some("If you overwrite it, the other application’s changes will be lost."),
-            &["Overwrite", "Cancel"],
+            &["Cancel", "Overwrite"],
             cx,
         );
         cx.spawn_in(window, async move |this, cx| {
-            let Ok(0) = answer.await else {
-                return false;
-            };
+            let overwrite = matches!(answer.await, Ok(1));
             this.update_in(cx, |this, window, cx| {
+                this.overwrite_prompt_open = false;
+                if !overwrite {
+                    return false;
+                }
                 let result = this.editor.update(cx, |e, _| e.document_mut().save_force());
                 let saved = result.is_ok();
                 this.report_save(result, window, cx);
@@ -225,8 +237,8 @@ impl Workspace {
         doc.is_dirty().then(|| doc.version())
     }
 
-    /// Ask to save unsaved changes, unless a save-changes prompt is already
-    /// showing, which counts as Cancel.
+    /// Ask to save unsaved changes, unless a save-changes or overwrite prompt
+    /// is already showing, which counts as Cancel.
     pub fn confirm_close(
         &mut self,
         window: &mut Window,
@@ -236,7 +248,7 @@ impl Workspace {
         if !doc.is_dirty() {
             return Task::ready(CloseOutcome::NothingToLose);
         }
-        if self.close_prompt_open {
+        if self.close_prompt_open || self.overwrite_prompt_open {
             return Task::ready(CloseOutcome::Cancel);
         }
         let version = doc.version();
