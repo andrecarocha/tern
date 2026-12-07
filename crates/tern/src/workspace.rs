@@ -2,12 +2,13 @@
 //! status bar.
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use gpui::{
     App, Context, Entity, FocusHandle, Focusable, PromptLevel, Subscription, Task, Window, div,
     prelude::*, px,
 };
-use tern_core::markdown::{self, OutlineItem, Stats};
+use tern_core::markdown::{self, Stats};
 
 use crate::editor::{Editor, EditorEvent, ViewMode};
 use crate::theme::{Theme, fonts};
@@ -15,6 +16,20 @@ use crate::{CloseWindow, Save, SaveAs, ToggleOutline, ToggleView};
 
 const TITLEBAR_HEIGHT: f32 = 38.;
 const SIDEBAR_WIDTH: f32 = 232.;
+const SYNC_COUNT_LIMIT: usize = 256 * 1024;
+const COUNT_PAUSE: Duration = Duration::from_millis(150);
+
+/// A word count and the document version it counts.
+#[derive(Clone, Copy)]
+struct WordCount {
+    version: u64,
+    stats: Stats,
+}
+
+struct Counting {
+    _task: Task<()>,
+    recount: bool,
+}
 
 /// What a window's save-changes prompt settled on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,9 +46,10 @@ pub struct Workspace {
     editor: Entity<Editor>,
     theme: Theme,
     show_outline: bool,
-    outline: Vec<OutlineItem>,
-    stats: Stats,
-    analyzed_version: Option<u64>,
+    word_count: Option<WordCount>,
+    seen_version: Option<u64>,
+    count_after_pause: Task<()>,
+    counting: Option<Counting>,
     /// A save-changes prompt is showing; further close requests are refused
     /// instead of stacking a second sheet.
     close_prompt_open: bool,
@@ -70,9 +86,10 @@ impl Workspace {
             editor,
             theme,
             show_outline: true,
-            outline: Vec::new(),
-            stats: Stats::default(),
-            analyzed_version: None,
+            word_count: None,
+            seen_version: None,
+            count_after_pause: Task::ready(()),
+            counting: None,
             close_prompt_open: false,
             _subscriptions: subscriptions,
         };
@@ -84,18 +101,66 @@ impl Workspace {
         &self.editor
     }
 
-    /// Recompute outline/stats (only when content changed) and sync the
-    /// window title and macOS "edited" dot.
     fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let doc = self.editor.read(cx).document();
-        if self.analyzed_version != Some(doc.version()) {
-            let text = doc.text();
-            self.outline = markdown::outline(&text);
-            self.stats = markdown::stats(&text);
-            self.analyzed_version = Some(doc.version());
-        }
         window.set_window_title(&doc.title());
         window.set_window_edited(doc.is_dirty());
+        let version = doc.version();
+        if self.seen_version == Some(version) {
+            return;
+        }
+        let opening = self.seen_version.replace(version).is_none();
+        if doc.buffer().len() < SYNC_COUNT_LIMIT {
+            let stats = markdown::stats(&doc.text());
+            self.word_count = Some(WordCount { version, stats });
+            self.count_after_pause = Task::ready(());
+        } else if opening {
+            self.count_words(cx);
+        } else {
+            let pause = cx.background_executor().timer(COUNT_PAUSE);
+            self.count_after_pause = cx.spawn(async move |this, cx| {
+                pause.await;
+                this.update(cx, |this, cx| this.count_words(cx)).ok();
+            });
+        }
+    }
+
+    fn count_words(&mut self, cx: &mut Context<Self>) {
+        let doc = self.editor.read(cx).document();
+        let version = doc.version();
+        if self
+            .word_count
+            .is_some_and(|shown| shown.version == version)
+        {
+            return;
+        }
+        if let Some(counting) = &mut self.counting {
+            counting.recount = true;
+            return;
+        }
+        let buffer = doc.buffer().clone();
+        let count = cx.background_spawn(async move { markdown::stats(&buffer.text()) });
+        let task = cx.spawn(async move |this, cx| {
+            let stats = count.await;
+            this.update(cx, |this, cx| {
+                if this.word_count.is_none_or(|shown| version > shown.version) {
+                    this.word_count = Some(WordCount { version, stats });
+                    cx.notify();
+                }
+                if this
+                    .counting
+                    .take()
+                    .is_some_and(|counting| counting.recount)
+                {
+                    this.count_words(cx);
+                }
+            })
+            .ok();
+        });
+        self.counting = Some(Counting {
+            _task: task,
+            recount: false,
+        });
     }
 
     fn save(&mut self, _: &Save, window: &mut Window, cx: &mut Context<Self>) {
@@ -319,9 +384,11 @@ impl Workspace {
     }
 
     fn render_outline(&self, cx: &Context<Self>) -> impl IntoElement {
-        let cursor = self.editor.read(cx).document().selection().head;
-        let current = self.outline.iter().rposition(|item| item.offset <= cursor);
-        let min_level = self.outline.iter().map(|i| i.level).min().unwrap_or(1);
+        let editor = self.editor.read(cx);
+        let outline = editor.outline();
+        let cursor = editor.document().selection().head;
+        let current = outline.iter().rposition(|item| item.offset <= cursor);
+        let min_level = outline.iter().map(|i| i.level).min().unwrap_or(1);
 
         div()
             .id("outline")
@@ -341,7 +408,7 @@ impl Workspace {
                     .text_color(self.theme.text_muted)
                     .child("OUTLINE"),
             )
-            .when(self.outline.is_empty(), |el| {
+            .when(outline.is_empty(), |el| {
                 el.child(
                     div()
                         .px_4()
@@ -350,7 +417,7 @@ impl Workspace {
                         .child("Headings appear here"),
                 )
             })
-            .children(self.outline.iter().enumerate().map(|(ix, item)| {
+            .children(outline.iter().enumerate().map(|(ix, item)| {
                 let offset = item.offset;
                 let is_current = Some(ix) == current;
                 let indent = px(16. + 12. * (item.level - min_level) as f32);
@@ -381,7 +448,14 @@ impl Workspace {
 
     fn render_status_bar(&self, cx: &Context<Self>) -> impl IntoElement {
         let (line, col) = self.editor.read(cx).document().cursor_position();
-        let words = self.stats.words;
+        let words = self.word_count.map(|WordCount { stats, .. }| {
+            format!(
+                "{} {} · {} min read",
+                stats.words,
+                if stats.words == 1 { "word" } else { "words" },
+                stats.reading_minutes()
+            )
+        });
         div()
             .h(px(26.))
             .flex_none()
@@ -393,11 +467,7 @@ impl Workspace {
             .border_color(self.theme.border)
             .text_size(px(12.))
             .text_color(self.theme.text_muted)
-            .child(format!(
-                "{words} {} · {} min read",
-                if words == 1 { "word" } else { "words" },
-                self.stats.reading_minutes()
-            ))
+            .child(words.unwrap_or_default())
             .child(format!("Ln {}, Col {}", line + 1, col + 1))
     }
 }
@@ -450,7 +520,11 @@ fn dirs_home() -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use gpui::{TestAppContext, WindowHandle};
+    use std::cell::RefCell;
+    use std::ops::Range;
+    use std::rc::Rc;
+
+    use gpui::{EntityInputHandler, TestAppContext, WindowHandle};
     use tern_core::Document;
 
     use super::*;
@@ -469,6 +543,45 @@ mod tests {
             .unwrap();
     }
 
+    fn edit(
+        handle: WindowHandle<Workspace>,
+        range_utf16: Range<usize>,
+        text: &str,
+        cx: &mut TestAppContext,
+    ) {
+        handle
+            .update(cx, |workspace, window, cx| {
+                workspace.editor().update(cx, |editor, cx| {
+                    editor.replace_text_in_range(Some(range_utf16), text, window, cx)
+                })
+            })
+            .unwrap();
+    }
+
+    fn shown_words(handle: WindowHandle<Workspace>, cx: &mut TestAppContext) -> Option<usize> {
+        handle
+            .read_with(cx, |workspace, _| {
+                workspace.word_count.map(|count| count.stats.words)
+            })
+            .unwrap()
+    }
+
+    fn text(handle: WindowHandle<Workspace>, cx: &mut TestAppContext) -> String {
+        handle
+            .read_with(cx, |workspace, cx| {
+                workspace.editor().read(cx).document().text()
+            })
+            .unwrap()
+    }
+
+    fn large_document() -> Document {
+        let line = "Ünïcödé prose, 中文 words and 👍🏽 emoji: the writer's draft.\n";
+        let document = Document::from_text(&line.repeat(SYNC_COUNT_LIMIT / line.len() + 100));
+        assert!(document.buffer().len() > SYNC_COUNT_LIMIT);
+        assert!(document.buffer().rope().chunks().count() > 100);
+        document
+    }
+
     fn confirm(handle: WindowHandle<Workspace>, cx: &mut TestAppContext) -> Task<CloseOutcome> {
         let task = handle
             .update(cx, |workspace, window, cx| {
@@ -485,6 +598,120 @@ mod tests {
                 workspace.editor().read(cx).document().version()
             })
             .unwrap()
+    }
+
+    #[gpui::test]
+    async fn small_document_word_count_follows_every_edit(cx: &mut TestAppContext) {
+        let handle = untitled(cx);
+        assert_eq!(shown_words(handle, cx), Some(0));
+        edit(handle, 0..0, "one two", cx);
+        assert_eq!(shown_words(handle, cx), Some(2));
+        edit(handle, 7..7, " three", cx);
+        assert_eq!(shown_words(handle, cx), Some(3));
+    }
+
+    #[gpui::test]
+    async fn large_document_word_count_updates_after_a_typing_pause(cx: &mut TestAppContext) {
+        let document = large_document();
+        let opened = markdown::stats(&document.text()).words;
+        let handle = cx.add_window(|window, cx| Workspace::new(document, window, cx));
+        assert_eq!(
+            shown_words(handle, cx),
+            None,
+            "no wrong count before the first"
+        );
+
+        edit(handle, 0..0, "Three more words ", cx);
+        cx.run_until_parked();
+        assert_eq!(
+            shown_words(handle, cx),
+            Some(opened),
+            "an older count shows while typing"
+        );
+        edit(handle, 0..0, "and two ", cx);
+        cx.run_until_parked();
+        assert_eq!(shown_words(handle, cx), Some(opened), "still typing");
+
+        cx.executor().advance_clock(COUNT_PAUSE);
+        assert_eq!(shown_words(handle, cx), Some(opened + 5));
+        assert_eq!(
+            shown_words(handle, cx),
+            Some(markdown::stats(&text(handle, cx)).words)
+        );
+    }
+
+    #[gpui::test]
+    async fn each_edit_restarts_the_typing_pause(cx: &mut TestAppContext) {
+        let handle = cx.add_window(|window, cx| Workspace::new(large_document(), window, cx));
+        cx.run_until_parked();
+        let opened = shown_words(handle, cx);
+        edit(handle, 0..0, "one ", cx);
+        cx.executor().advance_clock(COUNT_PAUSE * 2 / 3);
+        edit(handle, 0..0, "two ", cx);
+        cx.executor().advance_clock(COUNT_PAUSE * 2 / 3);
+        assert_eq!(shown_words(handle, cx), opened);
+        cx.executor().advance_clock(COUNT_PAUSE / 3);
+        assert_eq!(
+            shown_words(handle, cx),
+            Some(markdown::stats(&text(handle, cx)).words)
+        );
+    }
+
+    // Each seed runs the opening count and the end of the pause in a
+    // different order, so some seeds end the pause while the count runs.
+    #[gpui::test(iterations = 40)]
+    async fn a_pause_that_ends_during_a_count_still_counts_the_latest_text(
+        cx: &mut TestAppContext,
+    ) {
+        let handle = cx.add_window(|window, cx| Workspace::new(large_document(), window, cx));
+        edit(handle, 0..0, "Three more words ", cx);
+        cx.dispatcher.advance_clock_to_next_delayed();
+        cx.run_until_parked();
+        assert_eq!(
+            shown_words(handle, cx),
+            Some(markdown::stats(&text(handle, cx)).words)
+        );
+    }
+
+    #[gpui::test]
+    async fn an_older_count_never_replaces_a_newer_one(cx: &mut TestAppContext) {
+        let document = large_document();
+        let len = document.buffer().offset_to_utf16(document.buffer().len());
+        let handle = cx.add_window(|window, cx| Workspace::new(document, window, cx));
+        edit(handle, 0..len, "short note", cx);
+        assert_eq!(shown_words(handle, cx), Some(2));
+        cx.run_until_parked();
+        assert_eq!(
+            shown_words(handle, cx),
+            Some(2),
+            "the opening count landed late"
+        );
+    }
+
+    #[gpui::test]
+    async fn a_new_heading_reaches_the_outline_before_the_next_frame(cx: &mut TestAppContext) {
+        let handle = untitled(cx);
+        edit(handle, 0..0, "Intro\n\nbody", cx);
+        // Test windows draw after every update, which refreshes the editor's
+        // parse anyway. A subscriber sees what the workspace will render,
+        // before any draw.
+        let rendered = Rc::new(RefCell::new(Vec::new()));
+        handle
+            .update(cx, |workspace, _, cx| {
+                let rendered = rendered.clone();
+                cx.subscribe(workspace.editor(), move |_, editor, _, cx| {
+                    *rendered.borrow_mut() = editor
+                        .read(cx)
+                        .outline()
+                        .iter()
+                        .map(|item| (item.level, item.title.clone(), item.offset))
+                        .collect();
+                })
+                .detach();
+            })
+            .unwrap();
+        edit(handle, 0..0, "# ", cx);
+        assert_eq!(*rendered.borrow(), [(1, "Intro".to_string(), 0)]);
     }
 
     #[gpui::test]

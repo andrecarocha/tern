@@ -23,7 +23,7 @@
 use std::ops::Range;
 
 use pulldown_cmark::{CodeBlockKind, Event, LinkType, Parser, Tag};
-use tern_core::markdown::{Style, analyze};
+use tern_core::markdown::{Style, analyze, stats};
 
 #[allow(dead_code)]
 #[path = "head/markdown.rs"]
@@ -93,6 +93,23 @@ const FRAGMENTS: &[&str] = &[
     "\n",
     "\n",
     "\n",
+];
+
+const HEADINGS: &[&str] = &[
+    "# Title with `code`, *em* and **strong**\n",
+    "## [link](https://x.y) &amp; ![img](a.png) <b>html</b> <https://x.y>\n",
+    "### Closing hashes ###\n",
+    "#\n",
+    "#### \\# escaped [^1] &copy; [the reference manual]\n",
+    "> # Quoted heading\n",
+    "- ## Heading in a list item\n",
+    "Two line\nsetext title\n===\n",
+    "###### Six\n",
+    "####### Seven is a paragraph\n",
+    "  ## Indented\n",
+    "#\tTab heading\n",
+    "Trailing spaces   \n---\n",
+    "# Emoji 👍🏽 and 中文 ~~del~~\n",
 ];
 
 fn bytes_styles(
@@ -233,8 +250,7 @@ struct Counts {
     heading_off: usize,
 }
 
-#[test]
-fn analyze_spans_differ_from_head_only_where_intended() {
+fn documents(fragments: Vec<&'static str>) -> impl Iterator<Item = String> {
     let mut seed: u64 = 0x5eed_1234_abcd_0001;
     let mut next = move || {
         seed ^= seed << 13;
@@ -242,15 +258,94 @@ fn analyze_spans_differ_from_head_only_where_intended() {
         seed ^= seed << 17;
         seed
     };
+    (0..5000).map(move |_| {
+        let n = 2 + next() % 10;
+        (0..n)
+            .map(|_| fragments[(next() % fragments.len() as u64) as usize])
+            .collect()
+    })
+}
+
+const FIXTURE: &str = r#"# Live preview fixture
+
+Some **bold**, *italic*, `code`, ~~strike~~ and a [link](https://example.com).
+
+- bullet one
+- bullet **two**
+  - nested bullet
+1. first
+2. second
+
+- [ ] open task
+- [x] done task
+
+> A quoted line with *emphasis*
+> and a second line.
+
+---
+
+Setext heading
+--------------
+
+| Left | Center | Right |
+|:-----|:------:|------:|
+| a | **bold** | 1 |
+| longer cell text | `code` | 12345 |
+
+```rust
+fn main() {}
+```
+
+end
+"#;
+
+fn assert_outline_and_words_equal_head(text: &str) -> usize {
+    let headings: Vec<_> = analyze(text)
+        .1
+        .headings
+        .into_iter()
+        .map(|h| (h.level, h.title, h.offset))
+        .collect();
+    let expected: Vec<_> = head::outline(text)
+        .into_iter()
+        .map(|h| (h.level, h.title, h.offset))
+        .collect();
+    assert_eq!(headings, expected, "{text:?}");
+    let (words, expected_words) = (stats(text), head::stats(text));
+    assert_eq!(words.words, expected_words.words, "{text:?}");
+    assert_eq!(words.reading_minutes(), expected_words.reading_minutes());
+    expected.len()
+}
+
+#[test]
+fn analyze_headings_and_stats_equal_head() {
+    let documents: Vec<String> = documents([FRAGMENTS, HEADINGS].concat()).collect();
+    let with_headings = documents
+        .iter()
+        .filter(|text| assert_outline_and_words_equal_head(text) > 0)
+        .count();
+    assert!(
+        with_headings > 2500,
+        "{with_headings} documents have headings"
+    );
+    assert_eq!(assert_outline_and_words_equal_head(FIXTURE), 2);
+    let large: String = HEADINGS
+        .iter()
+        .cycle()
+        .take(10_000)
+        .map(|heading| format!("{heading}\nSome *prose* with `code` and a [link](u).\n\n"))
+        .collect();
+    assert!(large.len() > 500_000);
+    assert!(assert_outline_and_words_equal_head(&large) > 5000);
+}
+
+#[test]
+fn analyze_spans_differ_from_head_only_where_intended() {
     let (mut docs, mut changed_docs) = (0, 0);
     let mut counts = Counts::default();
     let mut unexpected = Vec::new();
     let mut examples = Vec::new();
-    for _ in 0..5000 {
-        let n = 2 + next() % 10;
-        let text: String = (0..n)
-            .map(|_| FRAGMENTS[(next() % FRAGMENTS.len() as u64) as usize])
-            .collect();
+    for text in documents(FRAGMENTS.to_vec()) {
         docs += 1;
         let new = analyze(&text).0;
         let old = head::highlight(&text);

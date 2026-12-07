@@ -19,8 +19,8 @@ those goals.
 │ buffer.rs     rope-backed text addressed by UTF-8 byte offsets           │
 │ document.rs   buffer + selection + history + path; all editing commands  │
 │ history.rs    undo/redo transactions with typing coalescing              │
-│ markdown.rs   highlight spans + block structure from one parse, outline, │
-│               word stats (pulldown-cmark)                                │
+│ markdown.rs   highlight spans, block structure and outline headings from │
+│               one parse (pulldown-cmark); word stats                     │
 │ table.rs      GFM tables as rows of styled cells                         │
 │ live.rs       Formatted-mode policy: per-line hidden markup, table rows  │
 └──────────────────────────────────────────────────────────────────────────┘
@@ -60,9 +60,12 @@ explicitly ends the current step.
      pulldown-cmark over the text once, flattens nested elements into
      contiguous, non-overlapping styled spans, and records the block
      structure the Formatted view needs (top-level block ranges, rules,
-     collapsible fences, tables, decoded entities). In Formatted mode, `live::Live` turns that
+     collapsible fences, tables, decoded entities) and the headings the
+     outline sidebar lists. In Formatted mode, `live::Live` turns that
      into a plan per visible line only, so an edit costs one parse in either
-     mode.
+     mode. The editor usually runs this step earlier, right after an edit
+     and before it reports the change, so the sidebar the workspace renders
+     next already shows the new headings.
    - Using the cached per-line heights, find the first visible line, then
      shape lines (with soft wrap) until the viewport is full. Each line's
      spans become GPUI `TextRun`s: font, weight, color, background,
@@ -135,6 +138,10 @@ table cache key.
 
 ## Threading
 
-Everything runs on the main thread today, and that's fine at current sizes.
-Highlighting and outline building are pure functions of the text, so they can
-move to GPUI's background executor once large files make it worthwhile.
+Everything runs on the main thread except the word count of documents of
+256 KB or more. Counting words costs about as much as the parse, so for those
+the workspace counts a rope snapshot on GPUI's background executor: right away
+when the file opens, then each time typing pauses for 150 ms. At most one
+count runs at a time, and the status bar shows a result whenever it is newer
+than the one on screen. The parse is a pure function of the text, so it can
+move to the background executor too once large files make it worthwhile.
