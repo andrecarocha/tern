@@ -1245,6 +1245,115 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_deleted_under_two_running_terns_leaves_neither_unlocked() {
+        let dir = folder("deleted-two");
+        let a = RecoveryStore::new(&dir);
+        let b = RecoveryStore::new(&dir);
+        let (a_slot, b_slot) = (a.slot(), b.slot());
+        let mut a_doc = edited("a");
+        let mut b_doc = edited("b");
+        assert!(a_slot.capture(&a_doc).unwrap().write().unwrap());
+        assert!(b_slot.capture(&b_doc).unwrap().write().unwrap());
+
+        // B makes the folder again, so A's next write finds it in place.
+        fs::remove_dir_all(&dir).unwrap();
+        b_doc.insert(" more");
+        assert!(b_slot.capture(&b_doc).unwrap().write().unwrap());
+        a_doc.insert(" more");
+        assert!(a_slot.capture(&a_doc).unwrap().write().unwrap());
+        assert!(
+            RecoveryStore::new(&dir).recover().unwrap().is_empty(),
+            "both Terns are still running"
+        );
+        assert_eq!(snapshot_texts(&dir), ["a more", "b more"]);
+
+        drop((a, a_slot, b, b_slot));
+        let mut recovered = texts(&dir);
+        recovered.sort();
+        assert_eq!(recovered, ["a more", "b more"]);
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_deleted_folder_gets_every_unsaved_window_back_at_the_next_write() {
+        let dir = folder("deleted-unedited");
+        let store = RecoveryStore::new(&dir);
+        let (one, two) = (store.slot(), store.slot());
+        let mut first = edited("window one");
+        assert!(one.capture(&first).unwrap().write().unwrap());
+        assert!(two.capture(&edited("window two")).unwrap().write().unwrap());
+
+        fs::remove_dir_all(&dir).unwrap();
+        first.insert(" more");
+        assert!(one.capture(&first).unwrap().write().unwrap());
+        assert_eq!(snapshot_texts(&dir), ["window one more", "window two"]);
+
+        // Tern dies with window two never edited again.
+        drop((store, one, two));
+        let mut recovered = texts(&dir);
+        recovered.sort();
+        assert_eq!(recovered, ["window one more", "window two"]);
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_recovered_window_left_unedited_survives_a_deleted_folder() {
+        let dir = folder("deleted-recovered");
+        let dead = RecoveryStore::new(&dir);
+        assert!(
+            dead.slot()
+                .capture(&edited("crashed"))
+                .unwrap()
+                .write()
+                .unwrap()
+        );
+        drop(dead);
+        let store = RecoveryStore::new(&dir);
+        let recovered = store.recover().unwrap();
+        assert_eq!(recovered.len(), 1);
+
+        fs::remove_dir_all(&dir).unwrap();
+        let other = store.slot();
+        assert!(other.capture(&edited("other")).unwrap().write().unwrap());
+        assert_eq!(snapshot_texts(&dir), ["crashed", "other"]);
+
+        drop((store, recovered, other));
+        let mut found = texts(&dir);
+        found.sort();
+        assert_eq!(found, ["crashed", "other"]);
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_tern_that_recovered_and_never_wrote_keeps_what_it_took() {
+        let dir = folder("recovered-unwritten");
+        let dead = RecoveryStore::new(&dir);
+        assert!(
+            dead.slot()
+                .capture(&edited("crashed"))
+                .unwrap()
+                .write()
+                .unwrap()
+        );
+        let dead_lock = lock_file(&dir, &dead.session.id);
+        drop(dead);
+        assert!(dead_lock.exists());
+
+        let first = RecoveryStore::new(&dir);
+        let taken = first.recover().unwrap();
+        assert_eq!(taken.len(), 1);
+        assert!(!dead_lock.exists(), "the dead Tern's lock is swept");
+        assert!(
+            RecoveryStore::new(&dir).recover().unwrap().is_empty(),
+            "the first Tern is still running"
+        );
+
+        drop((first, taken));
+        assert_eq!(texts(&dir), ["crashed"], "recovered once it is gone");
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
     fn an_untitled_document_emptied_leaves_nothing_to_recover() {
         let dir = folder("emptied");
         let slot = RecoveryStore::new(&dir).slot();
