@@ -49,8 +49,8 @@ pub struct Document {
     history: History,
     path: Option<PathBuf>,
     /// For a recovered document whose file changed or vanished after the
-    /// snapshot: that file. It names the window and seeds Save As, but saving
-    /// never writes it.
+    /// snapshot: that file. It names the window and seeds Save As; ⌘S never
+    /// writes it.
     recovered_from: Option<PathBuf>,
     /// Incremented on every content change; lets views cache derived data.
     version: u64,

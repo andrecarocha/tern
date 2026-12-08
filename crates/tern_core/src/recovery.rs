@@ -68,9 +68,9 @@ impl RecoveryStore {
     /// its file through `slot`, so a second crash before the next edit still
     /// has it. A document is bound to its file only if the file looks as it
     /// did when the snapshot was taken; otherwise it comes back as an unbound
-    /// copy that saving never writes over the file. Invalid files are skipped
-    /// and left on disk, since a newer Tern may own them. Leftover temp files
-    /// are deleted. Never opens the user's files.
+    /// copy, so ⌘S asks for a path instead of writing the file. Invalid files
+    /// are skipped and left on disk, since a newer Tern may own them. Leftover
+    /// temp files are deleted. Never opens the user's files.
     pub fn recover(&self) -> io::Result<Vec<Recovered>> {
         let dir = &self.session.dir;
         let entries = match fs::read_dir(dir) {
