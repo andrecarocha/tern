@@ -1374,6 +1374,26 @@ mod tests {
         assert_eq!(dir_entries(&dir).len(), 1);
     }
 
+    #[test]
+    fn save_leaves_temp_files_with_taken_names_alone() {
+        let dir = scratch_dir("taken-names");
+        let path = dir.join("note.md");
+        fs::write(&path, "text").unwrap();
+        // Another process with this PID could have left these. The temp name
+        // counter starts at 0, and this test binary saves fewer than 300 times.
+        let taken = |n: u32| dir.join(format!(".note.md.{}-{n}.tern-tmp", std::process::id()));
+        for n in 0..300 {
+            fs::write(taken(n), "kept").unwrap();
+        }
+
+        open_append_save(&path, " more");
+
+        assert_eq!(fs::read_to_string(&path).unwrap(), "text more");
+        for n in 0..300 {
+            assert_eq!(fs::read_to_string(taken(n)).unwrap(), "kept", "n={n}");
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn failed_in_place_save_keeps_the_new_text_in_a_file_named_in_the_error() {
@@ -1733,23 +1753,29 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn save_marks_a_file_tagged_with_an_old_encoding_as_utf8() {
+        use std::os::unix::fs::PermissionsExt as _;
         let encoding = c"com.apple.TextEncoding";
         let dir = scratch_dir("encoding");
         let single = dir.join("single.md");
+        let read_only = dir.join("read-only.md");
         let linked = dir.join("linked.md");
         let untagged = dir.join("untagged.md");
-        for path in [&single, &linked, &untagged] {
+        for path in [&single, &read_only, &linked, &untagged] {
             fs::write(path, "plain").unwrap();
         }
         fs::hard_link(&linked, dir.join("link.md")).unwrap();
-        set_xattr(&single, encoding, b"macintosh;0");
-        set_xattr(&linked, encoding, b"macintosh;0");
+        for path in [&single, &read_only, &linked] {
+            set_xattr(path, encoding, b"macintosh;0");
+        }
+        fs::set_permissions(&read_only, fs::Permissions::from_mode(0o444)).unwrap();
 
-        for path in [&single, &linked, &untagged] {
+        for path in [&single, &read_only, &linked, &untagged] {
             open_append_save(path, " caf\u{e9}");
         }
 
-        for path in [&single, &linked] {
+        let mode = fs::metadata(&read_only).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o444);
+        for path in [&single, &read_only, &linked] {
             let tag = xattr(path, encoding).map(|tag| String::from_utf8(tag).unwrap());
             assert_eq!(
                 tag.as_deref(),
