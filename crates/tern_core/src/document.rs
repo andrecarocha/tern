@@ -77,8 +77,9 @@ impl Document {
 
     /// Write the document to its path without changing which file that path
     /// names: symlinks are followed, hard links stay shared, and the file
-    /// keeps its permissions, group, extended attributes, hidden and nodump
-    /// flags, creation date, and on local volumes its ACL.
+    /// keeps its permissions and group. On macOS it also keeps its extended
+    /// attributes, hidden and nodump flags, creation date, and on local
+    /// volumes its ACL.
     pub fn save(&mut self) -> io::Result<()> {
         let path = self
             .path
@@ -634,6 +635,8 @@ fn overwrite_in_place(target: &Path, buffer: &Buffer, copy: TempFile) -> io::Res
         #[cfg(test)]
         tests::in_place_write_fail_point()?;
         file.set_len(buffer.len() as u64)?;
+        #[cfg(target_os = "macos")]
+        macos::mark_utf8(&file, target);
         file.sync_all()
     })();
     match result {
@@ -781,8 +784,9 @@ mod macos {
 
     use super::warn_not_kept;
 
-    /// Flags that only change how Finder shows the file. Immutable and
-    /// append-only are left out because they would block the next save.
+    /// Hidden hides the file in Finder and nodump keeps it out of backups.
+    /// Immutable and append-only are left out because they would block the
+    /// next save.
     const KEPT_FLAGS: u32 = libc::UF_HIDDEN | libc::UF_NODUMP;
 
     // The libc crate does not declare the ACL functions.
@@ -906,6 +910,7 @@ mod macos {
         if rc != 0 {
             warn_not_kept("extended attributes", target, &io::Error::last_os_error());
         }
+        mark_utf8(file, target);
         Acl::read_if_managed(&source)
             .inspect_err(|err| warn_not_kept("ACL", target, err))
             .ok()
@@ -921,10 +926,42 @@ mod macos {
         target: &Path,
     ) {
         let flags = meta.st_flags() & KEPT_FLAGS;
-        if flags != 0 && unsafe { libc::fchflags(file.as_raw_fd(), flags) } != 0 {
-            warn_not_kept("flags", target, &io::Error::last_os_error());
+        if flags != 0
+            && let Err(err) = add_flags(file, flags)
+        {
+            warn_not_kept("flags", target, &err);
         }
         set_acl(acl, file, target);
+    }
+
+    /// Keeps the flags the file already has: the rename gives it the
+    /// original's tracked flag, which holds its document ID.
+    fn add_flags(file: &fs::File, flags: u32) -> io::Result<()> {
+        let current = file.metadata()?.st_flags();
+        if unsafe { libc::fchflags(file.as_raw_fd(), current | flags) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// A `com.apple.TextEncoding` tag describes the old bytes, and saves
+    /// always write UTF-8.
+    pub(super) fn mark_utf8(file: &fs::File, target: &Path) {
+        const UTF8: &[u8] = b"utf-8;134217984";
+        let rc = unsafe {
+            libc::fsetxattr(
+                file.as_raw_fd(),
+                c"com.apple.TextEncoding".as_ptr(),
+                UTF8.as_ptr().cast(),
+                UTF8.len(),
+                0,
+                libc::XATTR_REPLACE,
+            )
+        };
+        let err = io::Error::last_os_error();
+        if rc != 0 && err.raw_os_error() != Some(libc::ENOATTR) {
+            warn_not_kept("text encoding", target, &err);
+        }
     }
 }
 
@@ -1166,10 +1203,76 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     fn set_flags(path: &Path, flags: u32) {
-        use std::os::unix::ffi::OsStrExt as _;
-        let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
-        let rc = unsafe { libc::chflags(c_path.as_ptr(), flags) };
+        let rc = unsafe { libc::chflags(c_path(path).as_ptr(), flags) };
         assert_eq!(rc, 0, "chflags failed: {}", io::Error::last_os_error());
+    }
+
+    #[cfg(target_os = "macos")]
+    fn c_path(path: &Path) -> std::ffi::CString {
+        use std::os::unix::ffi::OsStrExt as _;
+        std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn set_xattr(path: &Path, name: &std::ffi::CStr, value: &[u8]) {
+        let rc = unsafe {
+            libc::setxattr(
+                c_path(path).as_ptr(),
+                name.as_ptr(),
+                value.as_ptr().cast(),
+                value.len(),
+                0,
+                0,
+            )
+        };
+        assert_eq!(rc, 0, "setxattr failed: {}", io::Error::last_os_error());
+    }
+
+    #[cfg(target_os = "macos")]
+    fn xattr(path: &Path, name: &std::ffi::CStr) -> Option<Vec<u8>> {
+        let mut buf = [0u8; 64];
+        let len = unsafe {
+            libc::getxattr(
+                c_path(path).as_ptr(),
+                name.as_ptr(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                0,
+                0,
+            )
+        };
+        let len = usize::try_from(len).ok()?;
+        Some(buf[..len].to_vec())
+    }
+
+    /// The ID that Finder and apps use to find a file again after it moves.
+    #[cfg(target_os = "macos")]
+    fn document_id(path: &Path) -> u32 {
+        let mut attrs: libc::attrlist = unsafe { std::mem::zeroed() };
+        attrs.bitmapcount = libc::ATTR_BIT_MAP_COUNT;
+        attrs.commonattr = libc::ATTR_CMN_DOCUMENT_ID;
+        // The length of the returned data, then the ID.
+        let mut buf = [0u32; 2];
+        let rc = unsafe {
+            libc::getattrlist(
+                c_path(path).as_ptr(),
+                (&raw mut attrs).cast(),
+                buf.as_mut_ptr().cast(),
+                std::mem::size_of_val(&buf),
+                libc::FSOPT_ATTR_CMN_EXTENDED,
+            )
+        };
+        assert_eq!(rc, 0, "getattrlist failed: {}", io::Error::last_os_error());
+        buf[1]
+    }
+
+    #[cfg(unix)]
+    fn user_groups() -> Vec<libc::gid_t> {
+        let count = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
+        let mut groups = vec![0; usize::try_from(count).unwrap()];
+        unsafe { libc::getgroups(count, groups.as_mut_ptr()) };
+        groups.push(unsafe { libc::getegid() });
+        groups
     }
 
     #[cfg(target_os = "macos")]
@@ -1304,6 +1407,22 @@ mod tests {
         let mode = fs::metadata(&copy).unwrap().mode() & 0o777;
         assert_eq!(mode, 0o600, "the copy of a private file is {mode:o}");
         assert!(d.is_dirty());
+        let kept = fs::metadata(&copy).unwrap();
+
+        d.save().unwrap();
+
+        assert_eq!(fs::read_to_string(&a).unwrap(), "shared edited");
+        assert_eq!(
+            fs::read_to_string(dir.join("b.md")).unwrap(),
+            "shared edited"
+        );
+        let after = fs::metadata(&copy).unwrap();
+        assert_eq!(
+            (after.ino(), after.mtime(), after.mtime_nsec()),
+            (kept.ino(), kept.mtime(), kept.mtime_nsec())
+        );
+        assert_eq!(fs::read_to_string(&copy).unwrap(), "shared edited");
+        assert_eq!(dir_entries(&dir), [copies[0].as_str(), "a.md", "b.md"]);
     }
 
     #[cfg(target_os = "macos")]
@@ -1523,10 +1642,7 @@ mod tests {
         let path = dir.join("shared.md");
         fs::write(&path, "text").unwrap();
         let default_gid = fs::metadata(&path).unwrap().gid();
-        let count = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
-        let mut groups = vec![0; usize::try_from(count).unwrap()];
-        unsafe { libc::getgroups(count, groups.as_mut_ptr()) };
-        let Some(gid) = groups.into_iter().find(|&gid| {
+        let Some(gid) = user_groups().into_iter().find(|&gid| {
             gid != default_gid && std::os::unix::fs::chown(&path, None, Some(gid)).is_ok()
         }) else {
             eprintln!("save_keeps_the_group skipped: no second group to test with");
@@ -1543,17 +1659,53 @@ mod tests {
     }
 
     #[cfg(target_os = "macos")]
-    fn assert_save_keeps_flags(dir: &Path, kept: u32) {
-        use std::os::macos::fs::MetadataExt as _;
-        let path = dir.join("hidden.md");
-        fs::write(&path, "text").unwrap();
-        set_flags(&path, kept);
+    #[test]
+    fn save_of_a_file_in_a_group_the_user_is_not_in_takes_away_group_access() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let dir = scratch_dir("foreign-group");
+        let path = dir.join("foreign.md");
+        // A new file takes its folder's group, and /private/tmp belongs to wheel.
+        let outside = Path::new("/private/tmp")
+            .join(format!("tern-test-{}-foreign-group.md", std::process::id()));
+        fs::write(&outside, "text").unwrap();
+        let moved = fs::rename(&outside, &path);
+        fs::remove_file(&outside).ok();
+        let foreign_gid = fs::metadata(&path).map(|meta| meta.gid());
+        let dir_gid = fs::metadata(&*dir).unwrap().gid();
+        let Ok(foreign_gid) = moved.and(foreign_gid) else {
+            eprintln!("skipped: could not move a file from /private/tmp");
+            return;
+        };
+        if foreign_gid == dir_gid || user_groups().contains(&foreign_gid) {
+            eprintln!("skipped: the user is in the group of /private/tmp");
+            return;
+        }
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o660)).unwrap();
 
         open_append_save(&path, " more");
 
-        let flags = fs::metadata(&path).unwrap().st_flags();
-        assert_eq!(flags & kept, kept, "flags lost: {flags:#x}");
+        let meta = fs::metadata(&path).unwrap();
+        assert_ne!(meta.gid(), foreign_gid);
+        assert_eq!(meta.permissions().mode() & 0o7777, 0o600);
         assert_eq!(fs::read_to_string(&path).unwrap(), "text more");
+    }
+
+    #[cfg(target_os = "macos")]
+    fn assert_save_keeps_flags(dir: &Path, kept: u32) {
+        let path = dir.join("hidden.md");
+        fs::write(&path, "text").unwrap();
+        set_flags(&path, kept);
+        assert_save_keeps_flags_at(&path, kept);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn assert_save_keeps_flags_at(path: &Path, kept: u32) {
+        use std::os::macos::fs::MetadataExt as _;
+        open_append_save(path, " more");
+
+        let flags = fs::metadata(path).unwrap().st_flags();
+        assert_eq!(flags & kept, kept, "flags lost: {flags:#x}");
+        assert_eq!(fs::read_to_string(path).unwrap(), "text more");
     }
 
     #[cfg(target_os = "macos")]
@@ -1561,6 +1713,53 @@ mod tests {
     fn save_keeps_the_hidden_and_nodump_flags() {
         let dir = scratch_dir("hidden");
         assert_save_keeps_flags(&dir, libc::UF_HIDDEN | libc::UF_NODUMP);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn save_of_a_hidden_file_keeps_its_document_id() {
+        let dir = scratch_dir("tracked");
+        let path = dir.join("hidden.md");
+        fs::write(&path, "text").unwrap();
+        set_flags(&path, libc::UF_TRACKED | libc::UF_HIDDEN);
+        let id = document_id(&path);
+        assert_ne!(id, 0, "the volume gave the file no document ID");
+
+        assert_save_keeps_flags_at(&path, libc::UF_TRACKED | libc::UF_HIDDEN);
+
+        assert_eq!(document_id(&path), id);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn save_marks_a_file_tagged_with_an_old_encoding_as_utf8() {
+        let encoding = c"com.apple.TextEncoding";
+        let dir = scratch_dir("encoding");
+        let single = dir.join("single.md");
+        let linked = dir.join("linked.md");
+        let untagged = dir.join("untagged.md");
+        for path in [&single, &linked, &untagged] {
+            fs::write(path, "plain").unwrap();
+        }
+        fs::hard_link(&linked, dir.join("link.md")).unwrap();
+        set_xattr(&single, encoding, b"macintosh;0");
+        set_xattr(&linked, encoding, b"macintosh;0");
+
+        for path in [&single, &linked, &untagged] {
+            open_append_save(path, " caf\u{e9}");
+        }
+
+        for path in [&single, &linked] {
+            let tag = xattr(path, encoding).map(|tag| String::from_utf8(tag).unwrap());
+            assert_eq!(
+                tag.as_deref(),
+                Some("utf-8;134217984"),
+                "{}",
+                path.display()
+            );
+            assert_eq!(fs::read_to_string(path).unwrap(), "plain caf\u{e9}");
+        }
+        assert_eq!(xattr(&untagged, encoding), None);
     }
 
     /// An exFAT disk image mounted at the path it holds, detached on drop.
@@ -1643,28 +1842,14 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn save_keeps_xattrs_and_creation_date_and_bumps_mtime() {
-        use std::ffi::CString;
         use std::os::macos::fs::FileTimesExt as _;
-        use std::os::unix::ffi::OsStrExt as _;
         use std::time::{Duration, SystemTime};
 
         let dir = scratch_dir("xattr");
         let path = dir.join("tagged.md");
         fs::write(&path, "text").unwrap();
-        let c_path = CString::new(path.as_os_str().as_bytes()).unwrap();
         let name = c"com.example.note";
-        let value = b"keep me";
-        let rc = unsafe {
-            libc::setxattr(
-                c_path.as_ptr(),
-                name.as_ptr(),
-                value.as_ptr().cast(),
-                value.len(),
-                0,
-                0,
-            )
-        };
-        assert_eq!(rc, 0, "setxattr failed: {}", io::Error::last_os_error());
+        set_xattr(&path, name, b"keep me");
         let old = SystemTime::UNIX_EPOCH + Duration::from_secs(1_577_959_200);
         fs::File::options()
             .write(true)
@@ -1675,19 +1860,7 @@ mod tests {
 
         open_append_save(&path, " more");
 
-        let mut buf = [0u8; 64];
-        let len = unsafe {
-            libc::getxattr(
-                c_path.as_ptr(),
-                name.as_ptr(),
-                buf.as_mut_ptr().cast(),
-                buf.len(),
-                0,
-                0,
-            )
-        };
-        assert!(len >= 0, "xattr lost: {}", io::Error::last_os_error());
-        assert_eq!(&buf[..len as usize], value);
+        assert_eq!(xattr(&path, name).as_deref(), Some(&b"keep me"[..]));
         let meta = fs::metadata(&path).unwrap();
         assert_eq!(meta.created().unwrap(), old);
         assert!(meta.modified().unwrap() > old);
