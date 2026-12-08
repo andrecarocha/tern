@@ -10,7 +10,7 @@
 //!   nearly free.
 
 use std::collections::HashMap;
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -302,24 +302,66 @@ impl LaidLine {
         }
     }
 
-    /// One rectangle per visual row that the line-relative `range` covers.
-    /// `past_end` widens the last one to show a selection continues onto the
-    /// next line.
+    /// The display offset where each wrapped row after the first starts.
+    fn row_starts(&self) -> impl Iterator<Item = usize> + '_ {
+        let runs = self.wrapped.runs();
+        self.wrapped
+            .wrap_boundaries()
+            .iter()
+            .map(move |b| runs[b.run_ix].glyphs[b.glyph_ix].index)
+    }
+
+    /// Display offsets from the start of the first wrapped row that the
+    /// window-space span `top..bottom` shows to the end of the last one.
+    fn shown_offsets(&self, top: Pixels, bottom: Pixels) -> RangeInclusive<usize> {
+        let row_at = |y: Pixels| ((y - self.origin.y) / self.line_height).max(0.) as usize;
+        let len = self.wrapped.len();
+        let start = match row_at(top) {
+            0 => 0,
+            row => self.row_starts().nth(row - 1).unwrap_or(len),
+        };
+        let end = self.row_starts().nth(row_at(bottom)).unwrap_or(len);
+        start..=end
+    }
+
+    /// `WrappedLine::position_for_index` for each of the ascending display
+    /// offsets in `indices`, in one walk over the glyphs instead of one walk
+    /// per offset.
+    fn positions(&self, indices: &[usize]) -> Vec<Option<Point<Pixels>>> {
+        let layout = &self.wrapped.unwrapped_layout;
+        let mut glyphs = layout.runs.iter().flat_map(|run| &run.glyphs).peekable();
+        let mut x_for = |ix: usize| {
+            while glyphs.next_if(|g| g.index < ix).is_some() {}
+            glyphs.peek().map_or(layout.width, |g| g.position.x)
+        };
+        let mut row_starts = self.row_starts().peekable();
+        let (mut row, mut row_x) = (0, px(0.));
+        indices
+            .iter()
+            .map(|&ix| {
+                if ix > layout.len {
+                    return None;
+                }
+                while let Some(start) = row_starts.next_if(|&start| ix > start) {
+                    row += 1;
+                    row_x = x_for(start);
+                }
+                Some(point(x_for(ix) - row_x, self.line_height * row as f32))
+            })
+            .collect()
+    }
+
+    /// One rectangle per visual row from `p0` to `p1`, positions in the
+    /// wrapped line. `past_end` widens the last one to show a selection
+    /// continues onto the next line.
     fn row_bounds(
         &self,
-        range: Range<usize>,
+        p0: Point<Pixels>,
+        p1: Point<Pixels>,
         wrap_width: Pixels,
         past_end: bool,
     ) -> Vec<Bounds<Pixels>> {
         let lh = self.line_height;
-        let (Some(p0), Some(p1)) = (
-            self.wrapped
-                .position_for_index(self.display_ix(range.start), lh),
-            self.wrapped
-                .position_for_index(self.display_ix(range.end), lh),
-        ) else {
-            return Vec::new();
-        };
         let (r0, r1) = ((p0.y / lh) as usize, (p1.y / lh) as usize);
         (r0..=r1)
             .filter_map(|row| {
@@ -352,6 +394,8 @@ const PRESS_SLOP: Pixels = px(4.);
 struct EditorLayout {
     /// Document version the layout was built from.
     version: u64,
+    /// The editor's bounds in window space. Rows outside it aren't seen.
+    bounds: Bounds<Pixels>,
     wrap_width: Pixels,
     lines: Vec<LaidLine>,
     first_line_ix: usize,
@@ -1006,6 +1050,7 @@ impl Editor {
 
         EditorLayout {
             version: self.document.version(),
+            bounds,
             wrap_width,
             lines,
             first_line_ix,
@@ -1413,9 +1458,13 @@ impl Editor {
             if sel.end < line.start || sel.start > line_end {
                 continue;
             }
-            let local = sel.start.max(line.start) - line.start..sel.end.min(line_end) - line.start;
+            let ends = [sel.start.max(line.start), sel.end.min(line_end)]
+                .map(|offset| line.display_ix(offset - line.start));
+            let [Some(p0), Some(p1)] = line.positions(&ends)[..] else {
+                continue;
+            };
             let past_end = sel.end > line_end;
-            for bounds in line.row_bounds(local, layout.wrap_width, past_end) {
+            for bounds in line.row_bounds(p0, p1, layout.wrap_width, past_end) {
                 quads.push(fill(bounds, self.theme.selection));
             }
         }
@@ -1423,7 +1472,9 @@ impl Editor {
     }
 
     /// Quads behind the find matches on screen, the selected match solid.
-    /// They hug the glyphs rather than filling the line height.
+    /// They hug the glyphs rather than filling the line height. Only matches
+    /// on the wrapped rows in view are placed, so a long line with thousands
+    /// of matches costs one walk over its glyphs.
     fn match_quads(&self, layout: &EditorLayout) -> Vec<PaintQuad> {
         let Some(matches) = self.shown_matches() else {
             return Vec::new();
@@ -1435,15 +1486,28 @@ impl Editor {
                 continue;
             }
             let line_end = line.start + line.len;
-            for found in matches.overlapping(line.start..line_end) {
+            let display =
+                |offset: usize| line.display_ix(offset.clamp(line.start, line_end) - line.start);
+            let shown = line.shown_offsets(layout.bounds.top(), layout.bounds.bottom());
+            let in_line = matches.overlapping(line.start..line_end);
+            let first = in_line.partition_point(|m| display(m.end) <= *shown.start());
+            let last = in_line.partition_point(|m| display(m.start) <= *shown.end());
+            let in_view = &in_line[first..last.max(first)];
+            let ends: Vec<usize> = in_view
+                .iter()
+                .flat_map(|m| [display(m.start), display(m.end)])
+                .collect();
+            let points = line.positions(&ends);
+            for (found, ends) in in_view.iter().zip(points.as_chunks::<2>().0) {
+                let [Some(p0), Some(p1)] = *ends else {
+                    continue;
+                };
                 let color = if current.as_ref() == Some(found) {
                     self.theme.find_current
                 } else {
                     self.theme.find_match
                 };
-                let local =
-                    found.start.max(line.start) - line.start..found.end.min(line_end) - line.start;
-                for row in line.row_bounds(local, layout.wrap_width, false) {
+                for row in line.row_bounds(p0, p1, layout.wrap_width, false) {
                     let bounds = Bounds::new(
                         point(row.origin.x - px(1.), row.origin.y + row.size.height * 0.1),
                         size(row.size.width + px(2.), row.size.height * 0.8),
@@ -1873,4 +1937,185 @@ fn fit_columns(natural: &[Pixels], wrap_width: Pixels) -> Rc<TableColumns> {
         })
         .collect();
     Rc::new(TableColumns { columns, width: x })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::hint::black_box;
+    use std::time::Duration;
+
+    use gpui::{TestAppContext, WindowHandle};
+
+    use super::*;
+
+    fn editor_on(text: &str, cx: &mut TestAppContext) -> WindowHandle<Editor> {
+        let document = Document::from_text(text);
+        let handle = cx.add_window(|_, cx| Editor::new(document, Theme::light(), cx));
+        cx.run_until_parked();
+        handle
+    }
+
+    fn find(query: &str, editor: WindowHandle<Editor>, cx: &mut TestAppContext) {
+        editor
+            .update(cx, |editor, window, cx| {
+                editor.find(query, None, window, cx)
+            })
+            .unwrap();
+        cx.run_until_parked();
+    }
+
+    /// A note with an image embedded as `len` bytes of base64 on one line.
+    fn inline_image(len: usize) -> String {
+        const BASE64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let data: String = (0..len)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                BASE64[(seed % 64) as usize] as char
+            })
+            .collect();
+        format!("# Long line\n\n![img](data:image/png;base64,{data})\n\nAfter the image.\n")
+    }
+
+    #[gpui::test]
+    fn one_walk_positions_match_gpui_at_every_offset(cx: &mut TestAppContext) {
+        let editor = editor_on(&"Wrapped text with é, 日本語 and 🦀 in it. ".repeat(60), cx);
+        editor
+            .read_with(cx, |editor, _| {
+                let line = &editor.layout.as_ref().unwrap().lines[0];
+                assert!(line.wrapped.wrap_boundaries().len() > 10, "the line wraps");
+                let offsets: Vec<usize> = (0..=line.wrapped.len() + 1).collect();
+                let expected: Vec<_> = offsets
+                    .iter()
+                    .map(|&ix| line.wrapped.position_for_index(ix, line.line_height))
+                    .collect();
+                assert_eq!(line.positions(&offsets), expected);
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn a_long_line_highlights_every_match_in_view_and_places_no_others(cx: &mut TestAppContext) {
+        let editor = editor_on(&inline_image(20_000), cx);
+        find("a", editor, cx);
+        editor
+            .update(cx, |editor, _, cx| {
+                editor.scroll_y = px(2_000.);
+                cx.notify();
+            })
+            .unwrap();
+        cx.run_until_parked();
+        editor
+            .read_with(cx, |editor, _| {
+                let layout = editor.layout.as_ref().unwrap();
+                let view = layout.bounds;
+                let whole_line = EditorLayout {
+                    bounds: Bounds::new(
+                        point(view.left(), px(-1e6)),
+                        size(view.size.width, px(2e6)),
+                    ),
+                    ..layout.clone()
+                };
+                let in_view = |quads: &[PaintQuad]| {
+                    quads
+                        .iter()
+                        .map(|q| q.bounds)
+                        .filter(|b| b.intersects(&view))
+                        .collect::<Vec<_>>()
+                };
+                let placed = editor.match_quads(layout);
+                let everywhere = editor.match_quads(&whole_line);
+                assert!(!in_view(&placed).is_empty());
+                assert_eq!(in_view(&placed), in_view(&everywhere));
+                let near_view = view.dilate(layout.lines[0].line_height);
+                let off_screen = |quads: &[PaintQuad]| {
+                    quads
+                        .iter()
+                        .filter(|q| !q.bounds.intersects(&near_view))
+                        .count()
+                };
+                assert!(off_screen(&everywhere) > 0, "the line runs past the view");
+                assert_eq!(off_screen(&placed), 0);
+            })
+            .unwrap();
+    }
+
+    /// CPU time of this thread, so other load on the machine doesn't count.
+    fn thread_cpu() -> Duration {
+        const CLOCK_THREAD_CPUTIME_ID: u32 = 16;
+        unsafe extern "C" {
+            fn clock_gettime_nsec_np(clock: u32) -> u64;
+        }
+        Duration::from_nanos(unsafe { clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) })
+    }
+
+    /// Placing find highlights on a 200 KB line with thousands of one-letter
+    /// matches, against one gpui position lookup per match edge. Run in
+    /// release:
+    ///
+    /// cargo test --release -p tern find_highlights_bench -- --ignored --nocapture
+    #[gpui::test]
+    #[ignore]
+    fn find_highlights_bench(cx: &mut TestAppContext) {
+        const RUNS: usize = 7;
+        let editor = editor_on(&inline_image(200_000), cx);
+        find("a", editor, cx);
+        editor
+            .read_with(cx, |editor, _| {
+                let layout = editor.layout.as_ref().unwrap();
+                let line = layout.lines.iter().max_by_key(|l| l.len).unwrap();
+                let matches = editor
+                    .shown_matches()
+                    .unwrap()
+                    .overlapping(line.start..line.start + line.len);
+                let lookups = || {
+                    matches
+                        .iter()
+                        .flat_map(|m| [m.start, m.end])
+                        .filter_map(|ix| {
+                            let ix = line.display_ix(ix - line.start);
+                            line.wrapped.position_for_index(ix, line.line_height)
+                        })
+                        .count()
+                };
+                let time = |f: &dyn Fn() -> usize| {
+                    let start = thread_cpu();
+                    let work = black_box(f());
+                    (thread_cpu() - start, work)
+                };
+                let (mut walk, mut per_edge) = (Vec::new(), Vec::new());
+                let (mut quads, mut points) = (0, 0);
+                for _ in 0..RUNS {
+                    let (t, n) = time(&|| editor.match_quads(black_box(layout)).len());
+                    walk.push(t);
+                    quads = n;
+                    let (t, n) = time(&lookups);
+                    per_edge.push(t);
+                    points = n;
+                }
+                let summary = |mut times: Vec<Duration>| {
+                    times.sort();
+                    format!(
+                        "median {:?}, range {:?} to {:?}",
+                        times[RUNS / 2],
+                        times[0],
+                        times[RUNS - 1]
+                    )
+                };
+                println!(
+                    "{} bytes on the line, {} matches on it, thread CPU time per call\n\
+                     match_quads:            {} quads, {}\n\
+                     lookup per match edge:  {} points, {}",
+                    line.len,
+                    matches.len(),
+                    quads,
+                    summary(walk),
+                    points,
+                    summary(per_edge)
+                );
+            })
+            .unwrap();
+    }
 }

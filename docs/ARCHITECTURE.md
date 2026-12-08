@@ -80,8 +80,11 @@ explicitly ends the current step.
      removed elsewhere still re-measures the table. A wrap-width change keeps the
      natural widths and only refits them to the text column.
 2. **Paint.** Draw block decorations (code-block bands, quote bars), then the
-   selection rectangles, then the text, then the caret. Register the element
-   as the window's input handler so IME composition works.
+   selection rectangles and find highlights, then the text, then the caret.
+   Register the element as the window's input handler so IME composition
+   works. Find highlights are placed only for matches on the wrapped rows in
+   view, in one walk over each line's glyphs. Painting the text walks them
+   too, so thousands of matches on a long line add little to a frame.
 
 GPUI keeps a frame-to-frame cache of shaped lines, so a line whose text and
 style haven't changed is not reshaped.
@@ -94,7 +97,8 @@ reflowed layout again.
 
 `tests/live_bench.rs` (ignored, run in release) times `analyze` against a
 frozen copy of the initial commit's `highlight`, the lazy line plans, and the
-table cache key.
+table cache key. `find_highlights_bench` in `editor.rs` (ignored, run in
+release) times find highlights on a 200 KB line.
 
 ### Known performance limits (and the plan)
 
