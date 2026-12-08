@@ -792,12 +792,31 @@ mod macos {
         fn acl_free(acl: *mut c_void) -> c_int;
     }
 
+    /// The `statfs` flags of the volume that holds `file`.
+    pub(super) fn volume_flags(file: &fs::File) -> io::Result<u32> {
+        let mut volume = std::mem::MaybeUninit::<libc::statfs>::uninit();
+        if unsafe { libc::fstatfs(file.as_raw_fd(), volume.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(unsafe { volume.assume_init() }.f_flags)
+    }
+
+    /// Saves rewrite ACLs only on local volumes. On a network volume, smbfs
+    /// can map an empty ACL to an empty DACL, which Windows reads as deny-all.
+    pub(super) fn manages_acls(volume_flags: u32) -> bool {
+        volume_flags & libc::MNT_LOCAL as u32 != 0
+    }
+
     /// A file's ACL, entries marked inherited included.
     pub(super) struct Acl(*mut c_void);
 
     impl Acl {
-        /// `None` when the file has no ACL.
-        fn read(file: &fs::File) -> io::Result<Option<Self>> {
+        /// `None` when the file has no ACL or sits on a volume where saves
+        /// leave ACLs alone.
+        fn read_if_managed(file: &fs::File) -> io::Result<Option<Self>> {
+            if !manages_acls(volume_flags(file)?) {
+                return Ok(None);
+            }
             let acl = unsafe { acl_get_fd(file.as_raw_fd()) };
             if !acl.is_null() {
                 return Ok(Some(Self(acl)));
@@ -835,7 +854,7 @@ mod macos {
     /// An inherited deny-delete entry would stop the save from renaming the
     /// temp file, and a failed save from removing it.
     pub(super) fn take_acl(file: &fs::File, path: &Path) -> Option<Acl> {
-        let inherited = Acl::read(file).ok().flatten()?;
+        let inherited = Acl::read_if_managed(file).ok().flatten()?;
         if let Err(err) = Acl::empty().and_then(|empty| empty.write_to(file)) {
             eprintln!("tern: could not clear the ACL of {}: {err}", path.display());
         }
@@ -878,7 +897,7 @@ mod macos {
         if rc != 0 {
             warn_not_kept("extended attributes", target, &io::Error::last_os_error());
         }
-        Acl::read(&source)
+        Acl::read_if_managed(&source)
             .inspect_err(|err| warn_not_kept("ACL", target, err))
             .ok()
             .flatten()
@@ -1351,6 +1370,17 @@ mod tests {
             new_acl.contains("inherited deny delete"),
             "new file lost the folder's ACL: {new_acl}"
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn saves_manage_acls_only_on_local_volumes() {
+        let dir = scratch_dir("volume");
+        let file = fs::File::create(dir.join("probe.md")).unwrap();
+        let local = macos::volume_flags(&file).unwrap();
+
+        assert!(macos::manages_acls(local));
+        assert!(!macos::manages_acls(local & !(libc::MNT_LOCAL as u32)));
     }
 
     #[cfg(unix)]
