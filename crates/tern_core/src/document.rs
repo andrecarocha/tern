@@ -1559,6 +1559,105 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
+    fn save_as_to_another_name_of_its_own_file_keeps_the_file() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
+        let dir = scratch_dir("save-as-own-file");
+        fs::create_dir(dir.join("sub")).unwrap();
+        let a = dir.join("a.md");
+        let b = dir.join("b.md");
+        let link = dir.join("link.md");
+        fs::write(&a, "old").unwrap();
+        fs::set_permissions(&a, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::hard_link(&a, &b).unwrap();
+        symlink("a.md", &link).unwrap();
+        let name = c"com.example.note";
+        set_xattr(&a, name, b"keep me");
+        let mut d = Document::open(&a).unwrap();
+
+        for (path, text) in [
+            (link.clone(), "via symlink"),
+            (dir.join("sub/../a.md"), "via dot-dot"),
+            (b.clone(), "via hard link"),
+        ] {
+            d.set_selection(Selection {
+                anchor: 0,
+                head: d.buffer().len(),
+            });
+            d.insert(text);
+
+            d.save_as(&path).unwrap();
+
+            let case = path.display();
+            assert_eq!(fs::read_to_string(&a).unwrap(), text, "{case}");
+            assert_eq!(fs::read_to_string(&b).unwrap(), text, "{case}");
+            let meta = fs::metadata(&a).unwrap();
+            assert_eq!(meta.mode() & 0o7777, 0o600, "{case}");
+            assert_eq!(meta.nlink(), 2, "{case}");
+            assert_eq!(xattr(&a, name).as_deref(), Some(&b"keep me"[..]), "{case}");
+            assert!(
+                fs::symlink_metadata(&link).unwrap().file_type().is_symlink(),
+                "{case}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn failed_save_as_keeps_the_old_path_for_the_next_save() {
+        let dir = scratch_dir("save-as-fails");
+        let draft = dir.join("draft.md");
+        let a = dir.join("a.md");
+        let b = dir.join("b.md");
+        fs::write(&a, "old").unwrap();
+        fs::hard_link(&a, &b).unwrap();
+        let mut d = Document::from_text("draft");
+        d.save_as(&draft).unwrap();
+        d.set_selection(Selection::cursor(d.buffer().len()));
+        d.insert(" edited");
+
+        set_flags(&a, libc::UF_IMMUTABLE);
+        let failed = d.save_as(&a);
+        set_flags(&a, 0);
+
+        assert!(failed.is_err());
+        assert!(d.is_dirty());
+        d.save().unwrap();
+        assert_eq!(fs::read_to_string(&b).unwrap(), "old");
+        assert_eq!(fs::read_to_string(&a).unwrap(), "old");
+        assert_eq!(fs::read_to_string(&draft).unwrap(), "draft edited");
+        assert_eq!(d.path(), Some(draft.as_path()));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn save_of_a_file_whose_acl_hides_its_metadata_fails_and_keeps_the_file() {
+        for denied in ["readattr", "readsecurity"] {
+            let dir = scratch_dir(&format!("deny-{denied}"));
+            let path = dir.join("hidden.md");
+            fs::write(&path, "text").unwrap();
+            let name = c"com.example.note";
+            set_xattr(&path, name, b"keep me");
+            let mut d = open_append(&path, " more");
+            chmod(&["+a", &format!("everyone deny {denied}")], &path);
+
+            let saved = d.save();
+            let entries = dir_entries(&dir);
+            chmod(&["-N"], &path);
+
+            let err = saved.expect_err(denied);
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{denied}");
+            assert_eq!(entries, ["hidden.md"], "{denied}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), "text", "{denied}");
+            assert_eq!(
+                xattr(&path, name).as_deref(),
+                Some(&b"keep me"[..]),
+                "{denied}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
     fn in_place_save_in_a_folder_that_denies_deleting_files_leaves_no_copy_of_the_text() {
         let dir = scratch_dir("deny-delete-child");
         let a = dir.join("a.md");
