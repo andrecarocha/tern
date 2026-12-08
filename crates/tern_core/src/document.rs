@@ -77,8 +77,8 @@ impl Document {
 
     /// Write the document to its path without changing which file that path
     /// names: symlinks are followed, hard links stay shared, and the file
-    /// keeps its permissions, group, ACL, extended attributes, hidden flag
-    /// and creation date.
+    /// keeps its permissions, group, extended attributes, hidden and nodump
+    /// flags, creation date, and on local volumes its ACL.
     pub fn save(&mut self) -> io::Result<()> {
         let path = self
             .path
@@ -858,7 +858,12 @@ mod macos {
     /// An inherited deny-delete entry would stop the save from renaming the
     /// temp file, and a failed save from removing it.
     pub(super) fn take_acl(file: &fs::File, path: &Path) -> Option<Acl> {
-        let inherited = Acl::read_if_managed(file).ok().flatten()?;
+        let inherited = Acl::read_if_managed(file)
+            .inspect_err(|err| {
+                eprintln!("tern: could not read the ACL of {}: {err}", path.display());
+            })
+            .ok()
+            .flatten()?;
         if let Err(err) = Acl::empty().and_then(|empty| empty.write_to(file)) {
             eprintln!("tern: could not clear the ACL of {}: {err}", path.display());
         }
@@ -1215,6 +1220,43 @@ mod tests {
         assert_eq!(fs::read_to_string(&b).unwrap(), "shared via a");
         assert_eq!(fs::metadata(&a).unwrap().nlink(), 2);
         assert_eq!(dir_entries(&dir), ["a.md", "b.md"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hard_linked_save_of_shorter_text_leaves_none_of_the_old_bytes() {
+        let dir = scratch_dir("hardlink-shrink");
+        let a = dir.join("a.md");
+        let b = dir.join("b.md");
+        fs::write(&a, "a long line of old text that is longer").unwrap();
+        fs::hard_link(&a, &b).unwrap();
+
+        let mut d = Document::open(&a).unwrap();
+        d.select_all();
+        d.insert("héllo ✓");
+        d.save().unwrap();
+
+        assert_eq!(fs::read_to_string(&a).unwrap(), "héllo ✓");
+        assert_eq!(fs::read_to_string(&b).unwrap(), "héllo ✓");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_as_creates_a_file_with_the_same_mode_as_any_new_file() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = scratch_dir("new-file-mode");
+        let reference = dir.join("reference.md");
+        fs::write(&reference, "x").unwrap();
+        let expected = fs::metadata(&reference).unwrap().permissions().mode() & 0o7777;
+        let path = dir.join("new.md");
+
+        Document::from_text("new").save_as(&path).unwrap();
+
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(
+            mode, expected,
+            "a new file is {mode:o}, fs::write gives {expected:o}"
+        );
     }
 
     #[test]
