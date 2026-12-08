@@ -153,7 +153,9 @@ table cache key.
   changed or disappeared after the snapshot, the window opens unbound as
   "name (recovered)", and saving it asks for a new path. When several crashed
   Terns left snapshots of one file, only the newest binds to it and the
-  others open as copies too. Each running Tern is a session: its files are
+  others open as copies too. The newest is picked among the snapshots this
+  launch takes and those another Tern launching at the same moment took
+  first. One left on disk after an error doesn't count. Each running Tern is a session: its files are
   named after it, and it holds an `flock` on `.<session>.lock` until it exits
   or dies. Launch takes only the files of sessions whose lock is free, so a
   second Tern on the same folder leaves a running one's snapshots alone. On a
@@ -164,8 +166,9 @@ table cache key.
   edited since or not. A write that has nothing new to save checks too, so
   the quit flush puts every snapshot back even when no window was edited
   after the folder went. A session that never wrote makes no folder. A
-  snapshot that launch can't lock or move is logged and left for a later
-  launch, and the others still open. The folder is 0700 and its files 0600.
+  snapshot that launch can't read, lock or move is logged and left for a
+  later launch, and the others still open. The launch alert says how many
+  were left. The folder is 0700 and its files 0600.
 
 ## Threading
 

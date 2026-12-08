@@ -70,11 +70,12 @@ impl RecoveryStore {
     /// dirty document, oldest first. Each is moved into this session and keeps
     /// its file through `slot`, so a second crash before the next edit still
     /// has it. A document is bound to its file only if the file looks as it
-    /// did when the snapshot was taken and no newer snapshot taken here binds
-    /// to it; otherwise it comes back as an unbound copy, so ⌘S asks for a
-    /// path instead of writing the file. Invalid files are left on disk, since
-    /// a newer Tern may own them. A snapshot that can't be locked or moved now
-    /// is left for a later launch and counted in `skipped`. Leftover temp
+    /// did when the snapshot was taken and no newer snapshot binds to it,
+    /// whether taken here or by a Tern launching at the same moment;
+    /// otherwise it comes back as an unbound copy, so ⌘S asks for a path
+    /// instead of writing the file. Invalid files are left on disk, since a
+    /// newer Tern may own them. A snapshot that can't be read, locked or moved
+    /// now is left for a later launch and counted in `skipped`. Leftover temp
     /// files are deleted.
     /// Never opens the user's files.
     pub fn recover(&self) -> io::Result<RecoveryScan> {
@@ -99,6 +100,7 @@ impl RecoveryStore {
         let mut live = HashMap::new();
         let mut found = Vec::new();
         let mut leftovers = Vec::new();
+        let mut skipped = 0;
         for name in names {
             // A staged lock exists before its session's `.lock` does, so it
             // says nothing about whether that session is running.
@@ -123,7 +125,17 @@ impl RecoveryStore {
             if !name.ends_with(SUFFIX) {
                 continue;
             }
-            let Some(snapshot) = fs::read(&path).ok().and_then(|bytes| decode(&bytes)) else {
+            let bytes = match fs::read(&path) {
+                // Another Tern took it after the listing.
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(err) => {
+                    log::error!("couldn't read the recovery snapshot {name}: {err}");
+                    skipped += 1;
+                    continue;
+                }
+                Ok(bytes) => bytes,
+            };
+            let Some(snapshot) = decode(&bytes) else {
                 continue;
             };
             let modified = fs::symlink_metadata(&path)
@@ -133,8 +145,9 @@ impl RecoveryStore {
         }
         found.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
 
-        let mut skipped = 0;
-        let mut taken = Vec::new();
+        // Oldest first. `None` is one another Tern took first. It still counts
+        // for binding, since that Tern may bind its file, but it opens there.
+        let mut contenders = Vec::new();
         for (_, name, snapshot) in found {
             if let Err(err) = self.session.claim() {
                 log::error!("couldn't lock the recovery folder to take {name}: {err}");
@@ -146,32 +159,35 @@ impl RecoveryStore {
             // snapshot then counts as written before that and is restored.
             let generation = self.session.generation.load(Ordering::Acquire);
             match fs::rename(dir.join(&name), snapshot_file(dir, &id)) {
-                // Another Tern took it first.
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    contenders.push((None, snapshot));
+                }
                 Err(err) => {
                     log::error!("couldn't take the recovery snapshot {name}: {err}");
                     skipped += 1;
                 }
-                Ok(()) => taken.push((id, generation, snapshot)),
+                Ok(()) => contenders.push((Some((id, generation)), snapshot)),
             }
         }
 
-        // Newest first, so only the newest snapshot taken of a file binds to
-        // it. One left on disk can't be reopened now, so it takes no file.
+        // Newest first, so only the newest snapshot of a file binds to it,
+        // here or in the Tern that took it. One left on disk can't be reopened
+        // now, so it takes no file.
         let mut bound = HashSet::new();
-        let binds: Vec<bool> = taken
+        let binds: Vec<bool> = contenders
             .iter()
             .rev()
-            .map(|(_, _, snapshot)| {
+            .map(|(_, snapshot)| {
                 snapshot
                     .unchanged_file()
                     .is_some_and(|file| bound.insert(file))
             })
             .collect();
-        let recovered = taken
+        let recovered = contenders
             .into_iter()
             .zip(binds.into_iter().rev())
-            .map(|((id, generation, snapshot), binds)| {
+            .filter_map(|((taken, snapshot), binds)| {
+                let (id, generation) = taken?;
                 let copy = match &snapshot.path {
                     Some(path) if !binds => Some(if snapshot.stamp.is_none() {
                         CopyReason::WasCopy
@@ -188,11 +204,11 @@ impl RecoveryStore {
                     floor: body.version,
                     on_disk: Some((body, generation)),
                 };
-                Recovered {
+                Some(Recovered {
                     document,
                     slot: RecoverySlot::new(self.session.clone(), id, state),
                     copy,
-                }
+                })
             })
             .collect();
         for leftover in leftovers {
@@ -207,8 +223,8 @@ impl RecoveryStore {
 pub struct RecoveryScan {
     /// Every snapshot taken into this session, oldest first.
     pub recovered: Vec<Recovered>,
-    /// How many snapshots couldn't be taken now. They stay on disk for the
-    /// next launch.
+    /// How many snapshots couldn't be read or taken now. They stay on disk
+    /// for the next launch. One another Tern took is not counted.
     pub skipped: usize,
 }
 
@@ -1886,15 +1902,17 @@ mod tests {
         fs::remove_dir_all(dir).ok();
     }
 
-    #[test]
-    fn a_newer_snapshot_left_on_disk_does_not_unbind_the_older_one() {
-        let dir = folder("newer-skipped");
+    /// Two crashed Terns' snapshots of one unchanged doc.md, "older on disk"
+    /// and "newer on disk": the folder, doc.md, the recovery folder, and the
+    /// snapshots' names, older first.
+    fn two_snapshots_of_one_file(test: &str) -> (PathBuf, PathBuf, PathBuf, [String; 2]) {
+        let dir = folder(test);
         let file = dir.join("doc.md");
         fs::create_dir_all(&dir).unwrap();
         fs::write(&file, "on disk").unwrap();
         let recovery = dir.join("recovery");
         let now = SystemTime::now();
-        for (edit, age) in [("older ", 60), ("newer ", 30)] {
+        let names = [("older ", 60), ("newer ", 30)].map(|(edit, age)| {
             let mut document = Document::open(&file).unwrap();
             document.insert(edit);
             let slot = RecoveryStore::new(&recovery).slot();
@@ -1905,22 +1923,103 @@ mod tests {
                 .unwrap()
                 .set_modified(now - std::time::Duration::from_secs(age))
                 .unwrap();
-        }
+            slot.file()
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_owned()
+        });
+        (dir, file, recovery, names)
+    }
 
+    fn shown(scan: &RecoveryScan) -> Vec<(Option<&Path>, String, Option<CopyReason>)> {
+        scan.recovered
+            .iter()
+            .map(|r| (r.document.path(), r.document.text(), r.copy))
+            .collect()
+    }
+
+    #[test]
+    fn a_newer_snapshot_left_on_disk_does_not_unbind_the_older_one() {
+        let (dir, file, recovery, _) = two_snapshots_of_one_file("newer-skipped");
         let store = RecoveryStore::new(&recovery);
         // The newer snapshot's new name is taken by a folder, so it stays.
         fs::create_dir(recovery.join(format!("{}.1{SUFFIX}", store.session.id))).unwrap();
         let scan = store.recover().unwrap();
-        let found: Vec<_> = scan
-            .recovered
-            .iter()
-            .map(|r| (r.document.path(), r.document.text(), r.copy))
-            .collect();
         assert_eq!(
-            found,
+            shown(&scan),
             [(Some(file.as_path()), "older on disk".to_owned(), None)]
         );
         assert_eq!(scan.skipped, 1);
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn two_terns_launching_at_once_bind_one_window_to_the_file() {
+        let (dir, file, recovery, [older, newer]) = two_snapshots_of_one_file("two-launches");
+        let first = RecoveryStore::new(&recovery);
+        let second = RecoveryStore::new(&recovery);
+
+        // The first lists and reads both snapshots. Before it moves either,
+        // the second takes the newer one, as if it listed once the first had
+        // moved the older one. The first then finds the newer one gone.
+        let second_scan = std::cell::RefCell::new(None);
+        let listing = [older.clone(), newer.clone()].into_iter().chain(
+            std::iter::once_with(|| {
+                *second_scan.borrow_mut() = Some(second.recover_from([newer.clone()]).unwrap());
+                None
+            })
+            .flatten(),
+        );
+        let first_scan = first.recover_from(listing).unwrap();
+        let second_scan = second_scan.into_inner().unwrap();
+
+        assert_eq!(
+            shown(&first_scan),
+            [(
+                None,
+                "older on disk".to_owned(),
+                Some(CopyReason::NewerSnapshot)
+            )]
+        );
+        assert_eq!(
+            shown(&second_scan),
+            [(Some(file.as_path()), "newer on disk".to_owned(), None)]
+        );
+        assert_eq!(first_scan.skipped, 0, "the newer one was taken, not left");
+        assert_eq!(second_scan.skipped, 0);
+
+        // A third that listed both before they were taken finds them gone.
+        let third = RecoveryStore::new(&recovery)
+            .recover_from([older, newer])
+            .unwrap();
+        assert!(third.recovered.is_empty());
+        assert_eq!(third.skipped, 0);
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_snapshot_that_cannot_be_read_is_skipped_and_stays_for_a_later_launch() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = folder("unreadable");
+        let dead = RecoveryStore::new(&dir);
+        for text in ["first", "second"] {
+            assert!(dead.slot().capture(&edited(text)).unwrap().write().unwrap());
+        }
+        drop(dead);
+        let unreadable = dir.join(&names(&dir)[1]);
+        fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let scan = RecoveryStore::new(&dir).recover().unwrap();
+        let recovered: Vec<String> = scan.recovered.iter().map(|r| r.document.text()).collect();
+        assert_eq!(recovered, ["first"]);
+        assert_eq!(scan.skipped, 1);
+
+        fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(texts(&dir), ["second"], "a later launch gets it");
         fs::remove_dir_all(dir).ok();
     }
 
