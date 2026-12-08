@@ -1065,6 +1065,25 @@ mod tests {
     }
 
     #[gpui::test]
+    fn launching_with_two_names_opens_one_window_per_file_the_volume_has(cx: &mut TestAppContext) {
+        use std::os::unix::fs::MetadataExt as _;
+        // HFS+ keeps these apart and APFS makes them one file.
+        let (dir, files) = scratch("launch-two-names", &["Stra\u{df}e.md", "Strasse.md"]);
+        let inode = |path: &Path| std::fs::metadata(path).unwrap().ino();
+        let one_file = inode(&files[0]) == inode(&files[1]);
+
+        cx.update(|cx| launch(None, files.clone(), cx));
+        cx.run_until_parked();
+        let windows = shown(cx).len();
+        assert_eq!(
+            windows,
+            if one_file { 1 } else { 2 },
+            "one file: {one_file}"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[gpui::test]
     fn a_recovered_copy_restores_as_a_copy_again_and_the_alert_says_why(cx: &mut TestAppContext) {
         let (dir, files) = scratch("restore-copy-again", &["a.md"]);
         std::fs::write(&files[0], "disk a").unwrap();

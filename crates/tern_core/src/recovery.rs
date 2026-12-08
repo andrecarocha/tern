@@ -532,44 +532,77 @@ fn session_id(nanos: u128, pid: u32, count: u64) -> String {
 /// What every spelling of one file has in common, for telling whether two
 /// paths name the same file. It is not a path to open or show.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct FileKey(PathBuf);
+pub struct FileKey(Key);
+
+/// A found file's key and a missing file's key never match, since only the
+/// missing one's name is folded.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Key {
+    /// The path with symlinks resolved, spelled as the volume stores it.
+    Found(PathBuf),
+    /// The folder resolved and the name folded the way the volume compares
+    /// names, since a recovered window can be bound to a file that was
+    /// deleted and the system can't say how it was spelled.
+    Missing(PathBuf),
+}
 
 impl FileKey {
-    /// The path with symlinks resolved. A missing file resolves through its
-    /// folder, since a recovered window can be bound to a file that was
-    /// deleted. On a volume that ignores case, the name is folded for case
-    /// and Unicode normalization, so `a.md` and `A.md` match even when the
-    /// file is gone and the system can't say how it was spelled.
     pub fn of(path: &Path) -> Self {
-        let path = canonical(path);
-        let folded = match (
-            path.parent(),
-            path.file_name().and_then(|name| name.to_str()),
-        ) {
-            (Some(folder), Some(name)) => fold_name(folder, name).map(|name| folder.join(name)),
-            _ => None,
+        if let Ok(found) = path.canonicalize() {
+            return Self(Key::Found(found));
+        }
+        let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+        let missing = match (path.parent().map(Path::canonicalize), path.file_name()) {
+            (Some(Ok(folder)), Some(name)) => {
+                let folded = name.to_str().and_then(|name| fold_name(&folder, name));
+                folder.join(folded.as_deref().map_or(name, std::ffi::OsStr::new))
+            }
+            _ => path,
         };
-        Self(folded.unwrap_or(path))
+        Self(Key::Missing(missing))
     }
 }
 
-/// `path` with symlinks resolved, or for a missing file, its folder resolved
-/// and its name as given.
-fn canonical(path: &Path) -> PathBuf {
-    if let Ok(resolved) = path.canonicalize() {
-        return resolved;
-    }
-    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-    match (path.parent().map(Path::canonicalize), path.file_name()) {
-        (Some(Ok(folder)), Some(name)) => folder.join(name),
-        _ => path,
-    }
+/// What a volume ignores when it compares two names.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ignores {
+    Normalization,
+    CaseAndNormalization,
 }
 
 /// `name` in `folder` folded the way the volume compares names, or `None`
-/// when the volume tells names apart by case or can't be asked.
+/// when the volume compares names as spelled or can't be asked.
 #[cfg(target_os = "macos")]
 fn fold_name(folder: &Path, name: &str) -> Option<String> {
+    fold(name, ignores(folder)?)
+}
+
+/// Volumes that ignore case are asked through `pathconf`. APFS and HFS+
+/// ignore normalization even when they tell case apart.
+#[cfg(target_os = "macos")]
+fn ignores(folder: &Path) -> Option<Ignores> {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let folder = std::ffi::CString::new(folder.as_os_str().as_bytes()).ok()?;
+    // SAFETY: `folder` is NUL-terminated and outlives the call.
+    if unsafe { libc::pathconf(folder.as_ptr(), libc::_PC_CASE_SENSITIVE) } == 0 {
+        return Some(Ignores::CaseAndNormalization);
+    }
+    let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: `statfs` writes only into `stat` and reads the NUL-terminated
+    // `folder`, which outlives the call.
+    if unsafe { libc::statfs(folder.as_ptr(), stat.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    // SAFETY: `statfs` succeeded, so it filled `stat`, and the kernel ends
+    // `f_fstypename` with a NUL.
+    let kind = unsafe { std::ffi::CStr::from_ptr(stat.assume_init_ref().f_fstypename.as_ptr()) };
+    matches!(kind.to_bytes(), b"apfs" | b"hfs").then_some(Ignores::Normalization)
+}
+
+#[cfg(target_os = "macos")]
+fn fold(name: &str, ignores: Ignores) -> Option<String> {
     use core_foundation::base::TCFType as _;
     use core_foundation::string::CFString;
     use core_foundation_sys::base::kCFAllocatorDefault;
@@ -577,13 +610,7 @@ fn fold_name(folder: &Path, name: &str) -> Option<String> {
         CFStringCreateMutableCopy, CFStringFold, CFStringNormalize, kCFCompareCaseInsensitive,
         kCFStringNormalizationFormD,
     };
-    use std::os::unix::ffi::OsStrExt as _;
 
-    let folder = std::ffi::CString::new(folder.as_os_str().as_bytes()).ok()?;
-    // SAFETY: `folder` is NUL-terminated and outlives the call.
-    if unsafe { libc::pathconf(folder.as_ptr(), libc::_PC_CASE_SENSITIVE) } != 0 {
-        return None;
-    }
     let name = CFString::new(name);
     // SAFETY: `name` is a valid CFString for the copy. The copy is a new
     // mutable string that only this block touches, and `wrap_under_create_rule`
@@ -593,11 +620,13 @@ fn fold_name(folder: &Path, name: &str) -> Option<String> {
         if folded.is_null() {
             return None;
         }
-        // Folding can leave a decomposed string out of order, so normalize
-        // again after it.
         CFStringNormalize(folded, kCFStringNormalizationFormD);
-        CFStringFold(folded, kCFCompareCaseInsensitive, std::ptr::null());
-        CFStringNormalize(folded, kCFStringNormalizationFormD);
+        if ignores == Ignores::CaseAndNormalization {
+            // Folding can leave a decomposed string out of order, so
+            // normalize again after it.
+            CFStringFold(folded, kCFCompareCaseInsensitive, std::ptr::null());
+            CFStringNormalize(folded, kCFStringNormalizationFormD);
+        }
         Some(CFString::wrap_under_create_rule(folded).to_string())
     }
 }
@@ -1767,6 +1796,159 @@ mod tests {
         let full = std::env::current_dir().unwrap().join(&name);
         assert!(!full.exists());
         assert_eq!(FileKey::of(Path::new(&name)), FileKey::of(&full));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_volume_that_tells_case_apart_still_matches_normalization() {
+        let key = |name, ignores| fold(name, ignores).unwrap();
+        let normalization = Ignores::Normalization;
+        assert_eq!(
+            key("cafe\u{301}.md", normalization),
+            key("caf\u{e9}.md", normalization)
+        );
+        assert_ne!(key("DOC.md", normalization), key("doc.md", normalization));
+        let both = Ignores::CaseAndNormalization;
+        assert_eq!(key("CAFE\u{301}.MD", both), key("caf\u{e9}.md", both));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn missing_names_on_a_volume_that_tells_case_apart_stay_apart() {
+        // devfs tells case apart and is on every Mac.
+        let dev = Path::new("/dev");
+        let name = format!("tern-missing-{}", std::process::id());
+        assert!(!dev.join(&name).exists());
+        assert_ne!(
+            FileKey::of(&dev.join(&name)),
+            FileKey::of(&dev.join(name.to_uppercase()))
+        );
+    }
+
+    /// A disk image attached for one test, detached when dropped.
+    #[cfg(target_os = "macos")]
+    struct Volume {
+        dir: PathBuf,
+        mount: PathBuf,
+    }
+
+    #[cfg(target_os = "macos")]
+    impl Volume {
+        fn attach(name: &str, fs_name: &str) -> Self {
+            let dir = folder(&format!("volume-{name}"));
+            fs::create_dir_all(&dir).unwrap();
+            let image = dir.join("volume.dmg");
+            let mount = dir.join("mount");
+            let hdiutil = |args: &[&std::ffi::OsStr]| {
+                let status = std::process::Command::new("hdiutil")
+                    .args(args)
+                    .status()
+                    .unwrap();
+                assert!(status.success(), "hdiutil {args:?}");
+            };
+            hdiutil(&[
+                "create".as_ref(),
+                "-quiet".as_ref(),
+                "-size".as_ref(),
+                "20m".as_ref(),
+                "-fs".as_ref(),
+                fs_name.as_ref(),
+                "-volname".as_ref(),
+                format!("tern-{name}").as_ref(),
+                image.as_os_str(),
+            ]);
+            let volume = Self { dir, mount };
+            hdiutil(&[
+                "attach".as_ref(),
+                "-quiet".as_ref(),
+                "-nobrowse".as_ref(),
+                "-mountpoint".as_ref(),
+                volume.mount.as_os_str(),
+                image.as_os_str(),
+            ]);
+            volume
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    impl Drop for Volume {
+        fn drop(&mut self) {
+            if self.mount.exists() {
+                std::process::Command::new("hdiutil")
+                    .args(["detach".as_ref(), "-quiet".as_ref(), self.mount.as_os_str()])
+                    .status()
+                    .ok();
+            }
+            fs::remove_dir_all(&self.dir).ok();
+        }
+    }
+
+    /// Whether `a` and `b` are one file, by device and inode.
+    #[cfg(target_os = "macos")]
+    fn same_file(a: &Path, b: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt as _;
+        let (a, b) = (fs::metadata(a).unwrap(), fs::metadata(b).unwrap());
+        (a.dev(), a.ino()) == (b.dev(), b.ino())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "attaches disk images with hdiutil"]
+    fn file_keys_match_when_the_volume_names_one_file() {
+        let case_sensitive_apfs = Volume::attach("cs-apfs", "Case-sensitive APFS");
+        let hfs = Volume::attach("hfs", "HFS+");
+        let default = folder("volume-default");
+        fs::create_dir_all(&default).unwrap();
+        // A missing name can only be folded, not looked up, and HFS+ folds
+        // fewer characters than CoreFoundation. There a shared key is allowed
+        // for two names the volume keeps apart.
+        for (volume, missing_exact) in [
+            (default.as_path(), true),
+            (case_sensitive_apfs.mount.as_path(), true),
+            (hfs.mount.as_path(), false),
+        ] {
+            for (i, (a, b)) in [
+                ("DOC.md", "doc.md"),
+                ("cafe\u{301}.md", "caf\u{e9}.md"),
+                ("Stra\u{df}e.md", "strasse.md"),
+                ("\u{b5}.md", "\u{3bc}.md"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let dir = volume.join(format!("existing-{i}"));
+                fs::create_dir_all(&dir).unwrap();
+                let (a_path, b_path) = (dir.join(a), dir.join(b));
+                fs::write(&a_path, "").unwrap();
+                if !b_path.exists() {
+                    fs::write(&b_path, "").unwrap();
+                }
+                assert_eq!(
+                    FileKey::of(&a_path) == FileKey::of(&b_path),
+                    same_file(&a_path, &b_path),
+                    "existing {a:?} and {b:?} on {volume:?}"
+                );
+
+                let dir = volume.join(format!("missing-{i}"));
+                fs::create_dir_all(&dir).unwrap();
+                let one = one_file(&dir, a, b);
+                let same_key = FileKey::of(&dir.join(a)) == FileKey::of(&dir.join(b));
+                assert!(
+                    same_key == one || (!missing_exact && same_key),
+                    "missing {a:?} and {b:?} on {volume:?}: one file {one}, same key {same_key}"
+                );
+
+                let dir = volume.join(format!("only-{i}"));
+                fs::create_dir_all(&dir).unwrap();
+                fs::write(dir.join(b), "").unwrap();
+                assert_eq!(
+                    FileKey::of(&dir.join(a)) == FileKey::of(&dir.join(b)),
+                    dir.join(a).exists(),
+                    "{a:?} beside {b:?} on {volume:?}"
+                );
+            }
+        }
+        fs::remove_dir_all(default).ok();
     }
 
     #[cfg(unix)]

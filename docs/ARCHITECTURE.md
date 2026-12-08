@@ -109,9 +109,9 @@ table cache key.
 - **Opening.** Every path, whether from the command line, ⌘O, or Finder, goes
   through `open_paths`, which calls `open_window` for each one. `open_window`
   activates an existing window for the same file (compared by `FileKey`: the
-  canonical path, through the file's folder when the file is missing, with the
-  name folded for case and Unicode normalization on a volume that ignores
-  case) instead of opening a duplicate. Finder sends files as
+  canonical path as the volume spells it, or for a missing file its folder's
+  canonical path and its name folded the way the volume compares names)
+  instead of opening a duplicate. Finder sends files as
   `application:openURLs:`. AppKit delivers the launch documents before
   `applicationDidFinishLaunching:`, which is when GPUI runs the `run` closure,
   so `main` queues URLs on a channel and drains it at startup. If no window is
