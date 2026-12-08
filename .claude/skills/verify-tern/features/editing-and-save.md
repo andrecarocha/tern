@@ -9,7 +9,7 @@ Core text editing in both modes: typing, formatting shortcuts, undo and redo, at
 - ⌘Z / ⇧⌘Z, with typing coalesced into one undo step within 800 ms.
 - ⌘S writes the file. The titlebar shows "— Edited" while dirty.
 - ⌘W on a dirty doc shows the Save / Don't Save / Cancel prompt.
-- ⌘S (or Save in the ⌘W or ⌘Q prompt) on a file that another app changed since Tern opened or saved it shows "“doc.md” has been changed by another application." with Overwrite / Cancel. Cancel leaves the file as the other app wrote it and keeps the doc dirty. To drive it, append to `$RUN/doc.md` from the shell after `launch`, then type and press ⌘S.
+- ⌘S (or Save in the ⌘W or ⌘Q prompt) on a file that another app changed since Tern opened or saved it shows "“doc.md” has been changed by another application." with Cancel / Overwrite and no default button: Return and Space do nothing, Escape cancels, Overwrite needs a click. Cancel leaves the file as the other app wrote it and keeps the doc dirty. While the alert is up, ⌘S and ⌘W queue nothing. To drive it, append to `$RUN/doc.md` from the shell after `launch`, then type and press ⌘S.
 
 ## How to get to it (user POV)
 
