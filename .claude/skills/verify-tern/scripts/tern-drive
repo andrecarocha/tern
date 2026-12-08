@@ -10,9 +10,9 @@ BIN="$REPO/target/release/tern"
 HELPERS="$REPO/target/verify-tern/bin"
 PIDFILE="$RUN/tern.pid"
 # Snapshots of unsaved text go to the run dir, never to the real
-# ~/Library/Application Support/Tern/Recovery. A caller may point it elsewhere.
-RECOVERY_DEFAULT="$RUN/recovery"
-export TERN_RECOVERY_DIR="${TERN_RECOVERY_DIR:-$RECOVERY_DEFAULT}"
+# ~/Library/Application Support/Tern/Recovery. A TERN_RECOVERY_DIR the caller
+# exported for another run is ignored, so launch never restores its edits.
+export TERN_RECOVERY_DIR="$RUN/recovery"
 
 die() { echo "tern-drive: $*" >&2; exit 1; }
 pid() { [[ -f "$PIDFILE" ]] && cat "$PIDFILE" || die "no instance recorded in $RUN (run launch first)"; }
@@ -72,7 +72,7 @@ case "$cmd" in
     # Work on a copy so typing never modifies the source file.
     cp "$file" "$RUN/doc.md"
     # A fresh launch must not restore a previous run's unsaved edits.
-    [[ "$TERN_RECOVERY_DIR" == "$RECOVERY_DEFAULT" ]] && rm -rf "$RECOVERY_DEFAULT"
+    rm -rf "$TERN_RECOVERY_DIR"
     start
     ;;
   relaunch)
@@ -181,6 +181,6 @@ case "$cmd" in
     sed -n '2,3p' "$0"
     echo "commands: build | launch [file.md] | relaunch | crash | snapshots | doctor | key <k> [cmd,shift,alt,ctrl] | type <text> | click <x> <y> | dclick <x> <y> [count] | scroll <x> <y> <dy> [steps] | shot <name> | text | stop"
     echo "run dir: $RUN (override with TERN_VERIFY_RUN)"
-    echo "recovery dir: $TERN_RECOVERY_DIR (override with TERN_RECOVERY_DIR)"
+    echo "recovery dir: $TERN_RECOVERY_DIR (always \$RUN/recovery)"
     ;;
 esac

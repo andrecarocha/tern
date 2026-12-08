@@ -19,7 +19,7 @@ Double-click a `.md` file in Finder or use Open With › Tern. Click the Dock ic
 This path needs the bundle, not `$D launch`. Build it with `script/bundle-mac`, then launch through LaunchServices and record the PID yourself so `$D` can drive it:
 
 ```sh
-R=$PWD/target/verify-tern/bundle; export TERN_VERIFY_RUN=$R TERN_RECOVERY_DIR=$R/recovery; mkdir -p $R
+R=$PWD/target/verify-tern/bundle; export TERN_VERIFY_RUN=$R; mkdir -p $R
 rm -rf $R/recovery
 printf '# A\n' > "$R/a b é.md"; printf '# B\n' > $R/b.md
 T="$PWD/target/release/Tern.app/Contents/MacOS/tern"

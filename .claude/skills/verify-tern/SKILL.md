@@ -31,7 +31,7 @@ The file is **copied** to `$RUN/doc.md` before opening, so typing and ⌘S never
 
 `$RUN` defaults to `target/verify-tern/current`. Set `TERN_VERIFY_RUN=target/verify-tern/<name>` to keep separate evidence sets or run a second instance.
 
-Tern snapshots unsaved text to a recovery folder and restores it at the next launch. `launch` and `relaunch` point that folder at `$RUN/recovery` through `TERN_RECOVERY_DIR`, so they never read or write the real `~/Library/Application Support/Tern/Recovery`. Any other way of starting Tern (the bundle through `open`, `cargo run`) uses the real folder unless you pass the variable yourself; for `open`, that means `open --env TERN_RECOVERY_DIR=…`. `launch` empties `$RUN/recovery` first, so a fresh launch never restores an earlier run's edits. `relaunch` keeps both `doc.md` and the folder.
+Tern snapshots unsaved text to a recovery folder and restores it at the next launch. `launch` and `relaunch` point that folder at `$RUN/recovery` through `TERN_RECOVERY_DIR`, so they never read or write the real `~/Library/Application Support/Tern/Recovery`. They ignore any `TERN_RECOVERY_DIR` already in your environment. Any other way of starting Tern (the bundle through `open`, `cargo run`) uses the real folder unless you pass the variable yourself; for `open`, that means `open --env TERN_RECOVERY_DIR=…`. `launch` empties `$RUN/recovery` first, so a fresh launch never restores an earlier run's edits. `relaunch` keeps both `doc.md` and the folder.
 
 ## Doctor
 

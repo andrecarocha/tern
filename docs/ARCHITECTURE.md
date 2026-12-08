@@ -150,11 +150,16 @@ table cache key.
   recovered file activates its recovered window. One alert follows.
   Each snapshot records the file's modification time and length. If the file
   changed or disappeared after the snapshot, the window opens unbound as
-  "name (recovered)", and saving it asks for a new path. Each running Tern is
-  a session: its files are named after it, and it holds an `flock` on
-  `.<session>.lock` until it exits or dies. Launch takes only the files of
-  sessions whose lock is free, so a second Tern on the same folder leaves a
-  running one's snapshots alone. The folder is 0700 and its files 0600.
+  "name (recovered)", and saving it asks for a new path. When several crashed
+  Terns left snapshots of one file, only the newest binds to it and the
+  others open as copies too. Each running Tern is a session: its files are
+  named after it, and it holds an `flock` on `.<session>.lock` until it exits
+  or dies. Launch takes only the files of sessions whose lock is free, so a
+  second Tern on the same folder leaves a running one's snapshots alone. On a
+  file system without `flock` (some network mounts), every other session
+  counts as gone, as on non-Unix systems. If the folder is deleted while Tern
+  runs, the next snapshot makes it again. The folder is 0700 and its files
+  0600.
 
 ## Threading
 
