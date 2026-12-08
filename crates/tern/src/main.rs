@@ -71,17 +71,7 @@ fn main() {
         while let Ok(urls) = url_rx.try_recv() {
             launch_paths.extend(file_paths_from_urls(&urls));
         }
-        let recovered = recovery_dir()
-            .map(|dir| enable_recovery(dir, cx))
-            .unwrap_or_default();
-        // Before the launch paths, so opening a recovered file activates its
-        // recovered window instead of reading the file into a second one.
-        let reopened = reopen(recovered, cx);
-        open_paths(launch_paths, cx);
-        if workspaces(cx).next().is_none() {
-            open_untitled(cx);
-        }
-        announce_recovered(&reopened, cx);
+        launch(recovery_dir(), launch_paths, cx);
 
         cx.spawn(async move |cx| {
             while let Some(urls) = url_rx.next().await {
@@ -111,6 +101,22 @@ fn recovery_dir() -> Option<PathBuf> {
             .filter(|home| !home.is_empty())
             .map(|home| PathBuf::from(home).join("Library/Application Support/Tern/Recovery")),
     }
+}
+
+/// Reopen what the last session left in `recovery` and turn on autosave
+/// there, then open `paths`, then show one alert about what came back.
+/// Recovery runs first, so opening a recovered file activates its recovered
+/// window instead of reading the file into a second one.
+fn launch(recovery: Option<PathBuf>, paths: Vec<PathBuf>, cx: &mut App) {
+    let recovered = recovery
+        .map(|dir| enable_recovery(dir, cx))
+        .unwrap_or_default();
+    let reopened = reopen(recovered, cx);
+    open_paths(paths, cx);
+    if workspaces(cx).next().is_none() {
+        open_untitled(cx);
+    }
+    announce_recovered(&reopened, cx);
 }
 
 /// Turn on autosave into `dir` for every window opened from now on, and
@@ -792,11 +798,7 @@ mod tests {
         leave_snapshot(&recovery, Some(&files[0]), "typed a, ");
         leave_snapshot(&recovery, Some(&files[1]), "typed b, ");
 
-        cx.update(|cx| {
-            let recovered = enable_recovery(recovery.clone(), cx);
-            let titles = reopen(recovered, cx);
-            announce_recovered(&titles, cx);
-        });
+        cx.update(|cx| launch(Some(recovery.clone()), Vec::new(), cx));
         cx.run_until_parked();
         let (message, detail) = cx.pending_prompt().expect("a recovery alert");
         assert_eq!(message, "Tern recovered unsaved changes to 2 documents.");
@@ -842,11 +844,7 @@ mod tests {
         leave_snapshot(&recovery, Some(&files[0]), "typed, ");
         std::fs::write(&files[0], "edited elsewhere").unwrap();
 
-        cx.update(|cx| {
-            let recovered = enable_recovery(recovery.clone(), cx);
-            let titles = reopen(recovered, cx);
-            announce_recovered(&titles, cx);
-        });
+        cx.update(|cx| launch(Some(recovery.clone()), Vec::new(), cx));
         cx.run_until_parked();
         let (message, detail) = cx.pending_prompt().expect("a recovery alert");
         assert_eq!(message, "Tern recovered unsaved changes to “a.md”.");
@@ -894,11 +892,7 @@ mod tests {
         leave_snapshot(&recovery, Some(&files[0]), "older, ");
         leave_snapshot(&recovery, Some(&files[0]), "newer, ");
 
-        cx.update(|cx| {
-            let recovered = enable_recovery(recovery.clone(), cx);
-            let titles = reopen(recovered, cx);
-            announce_recovered(&titles, cx);
-        });
+        cx.update(|cx| launch(Some(recovery.clone()), Vec::new(), cx));
         cx.run_until_parked();
         let (message, detail) = cx.pending_prompt().expect("a recovery alert");
         assert_eq!(message, "Tern recovered unsaved changes to 2 documents.");
@@ -960,11 +954,7 @@ mod tests {
         let recovery = dir.join("recovery");
         leave_snapshot(&recovery, None, "draft");
 
-        cx.update(|cx| {
-            let recovered = enable_recovery(recovery.clone(), cx);
-            let titles = reopen(recovered, cx);
-            announce_recovered(&titles, cx);
-        });
+        cx.update(|cx| launch(Some(recovery.clone()), Vec::new(), cx));
         cx.run_until_parked();
         let (message, _) = cx.pending_prompt().expect("a recovery alert");
         assert_eq!(message, "Tern recovered unsaved changes to “Untitled”.");
@@ -979,12 +969,7 @@ mod tests {
         let recovery = dir.join("recovery");
         leave_snapshot(&recovery, Some(&files[0]), "typed");
 
-        cx.update(|cx| {
-            let recovered = enable_recovery(recovery.clone(), cx);
-            let titles = reopen(recovered, cx);
-            open_paths([files[0].clone()], cx);
-            announce_recovered(&titles, cx);
-        });
+        cx.update(|cx| launch(Some(recovery.clone()), vec![files[0].clone()], cx));
         cx.run_until_parked();
         let (message, _) = cx.pending_prompt().expect("a recovery alert");
         assert_eq!(message, "Tern recovered unsaved changes to “a.md”.");
