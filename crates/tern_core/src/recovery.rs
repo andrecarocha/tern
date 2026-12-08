@@ -30,6 +30,7 @@ const LOCK_SUFFIX: &str = ".lock";
 const STAGED_LOCK_SUFFIX: &str = ".lock.new";
 
 static NONCE: AtomicU64 = AtomicU64::new(0);
+static SESSIONS: AtomicU64 = AtomicU64::new(0);
 
 /// Every file it writes is `dir.join(<generated name>)`; the user's path is
 /// only data inside a file.
@@ -46,7 +47,12 @@ impl RecoveryStore {
         Self {
             session: Arc::new(Session {
                 dir: dir.into(),
-                id: format!("{nanos:x}-{:x}", std::process::id()),
+                // The clock alone repeats: macOS gives microseconds.
+                id: format!(
+                    "{nanos:x}-{:x}-{:x}",
+                    std::process::id(),
+                    SESSIONS.fetch_add(1, Ordering::Relaxed)
+                ),
                 lock: Mutex::new(None),
                 generation: AtomicU64::new(0),
                 restored: AtomicU64::new(0),
@@ -2215,5 +2221,14 @@ mod tests {
         assert_eq!(snapshot_texts(&dir), ["draft"]);
         drop((first, slot));
         fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn stores_made_in_one_process_never_share_a_session() {
+        let dir = folder("same-process");
+        let ids: HashSet<String> = (0..10_000)
+            .map(|_| RecoveryStore::new(&dir).session.id.clone())
+            .collect();
+        assert_eq!(ids.len(), 10_000);
     }
 }
