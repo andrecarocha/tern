@@ -714,8 +714,9 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
 
-    /// The items of the menu titled `name` as the menu bar shows them, each
-    /// with the shortcut the macOS menu builder would display.
+    /// The items of the menu titled `name`, each with the key equivalent GPUI
+    /// assigns it from the keymap. This is not what macOS draws: macOS hides
+    /// ⌘? next to Tern Help.
     fn rendered_menu(name: &str, cx: &App) -> Vec<String> {
         let keymap = cx.key_bindings();
         let keymap = keymap.borrow();

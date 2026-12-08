@@ -19,11 +19,12 @@ Click Tern, Window or Help in the menu bar, or press the shortcut.
 
 ## Driving it with tern-drive
 
-Take the dump right after launch, before you open any menu. The menu dump reads every item, its key equivalent and whether it is enabled, through Accessibility. It opens no menu and triggers nothing:
+Take the dump right after launch, before you open any menu. The menu dump reads every item, its key equivalent and whether it is enabled, through Accessibility. It brings Tern to the front, opens no menu and triggers nothing. `enabled=` only means something while Tern is frontmost, because Minimize, Zoom and the other window actions are disabled when no Tern window is main:
 
 ```sh
-PID=$(cat $TERN_VERIFY_RUN/tern.pid)
+PID=$(cat "${TERN_VERIFY_RUN:-target/verify-tern/current}/tern.pid")
 osascript -e "tell application \"System Events\" to tell (first process whose unix id is $PID)
+set frontmost to true
 set out to \"\"
 repeat with m in menu bar items of menu bar 1
   set out to out & \"## \" & (name of m) & linefeed
