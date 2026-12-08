@@ -12,9 +12,9 @@ use std::rc::Rc;
 use futures::StreamExt;
 use futures::channel::mpsc;
 use gpui::{
-    App, Application, AsyncApp, Bounds, Focusable, KeyBinding, Menu, MenuItem, PathPromptOptions,
-    PromptButton, PromptLevel, SystemMenuType, TitlebarOptions, WindowBounds, WindowHandle,
-    WindowId, WindowOptions, actions, point, prelude::*, px, size,
+    AnyWindowHandle, App, Application, AsyncApp, Bounds, Focusable, KeyBinding, Menu, MenuItem,
+    PathPromptOptions, PromptButton, PromptLevel, SystemMenuType, TitlebarOptions, WindowBounds,
+    WindowHandle, WindowId, WindowOptions, actions, point, prelude::*, px, size,
 };
 use tern_core::Document;
 
@@ -96,10 +96,10 @@ fn register_app_actions(cx: &mut App) {
     cx.on_action(|_: &Open, cx| prompt_and_open(cx));
     // A menu action runs inside an update of the active window, and the
     // prompt needs to update that same window, so it waits for the next turn.
-    let about_showing = Rc::new(Cell::new(false));
+    let about_window = Rc::new(Cell::new(None));
     cx.on_action(move |_: &About, cx| {
-        let showing = about_showing.clone();
-        cx.defer(move |cx| show_about(showing, cx));
+        let about_window = about_window.clone();
+        cx.defer(move |cx| show_about(about_window, cx));
     });
     cx.on_action(|_: &Hide, cx| cx.hide());
     cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
@@ -208,8 +208,16 @@ fn host_window(cx: &mut App) -> Option<WindowHandle<Workspace>> {
         .or_else(|| workspaces(cx).last())
 }
 
-fn show_about(showing: Rc<Cell<bool>>, cx: &mut App) {
-    if showing.get() {
+/// `about_window` names the window whose sheet shows About. AppKit keeps a
+/// sheet's answer pending forever if its window closes, so a window that is
+/// gone no longer counts.
+fn show_about(about_window: Rc<Cell<Option<AnyWindowHandle>>>, cx: &mut App) {
+    if let Some(shown) = about_window.get()
+        && cx.windows().contains(&shown)
+    {
+        shown
+            .update(cx, |_, window, _| window.activate_window())
+            .ok();
         return;
     }
     let Some(host) = host_window(cx) else {
@@ -227,10 +235,13 @@ fn show_about(showing: Rc<Cell<bool>>, cx: &mut App) {
             &[PromptButton::ok("OK")],
             cx,
         );
-        showing.set(true);
+        let shown = window.window_handle();
+        about_window.set(Some(shown));
         cx.spawn(async move |_, _| {
             answer.await.ok();
-            showing.set(false);
+            if about_window.get() == Some(shown) {
+                about_window.set(None);
+            }
         })
         .detach();
     })
@@ -355,6 +366,7 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("alt-cmd-h", HideOthers, None),
         KeyBinding::new("cmd-m", Minimize, None),
         KeyBinding::new("ctrl-cmd-f", ToggleFullScreen, None),
+        KeyBinding::new("cmd-?", OpenHelp, None),
         // Editing
         KeyBinding::new("backspace", Backspace, ed),
         KeyBinding::new("shift-backspace", Backspace, ed),
@@ -750,7 +762,7 @@ mod tests {
                 rendered_menu("Window", cx),
                 ["---", "Minimize cmd-m", "Zoom"]
             );
-            assert_eq!(rendered_menu("Help", cx), ["Tern Help"]);
+            assert_eq!(rendered_menu("Help", cx), ["Tern Help cmd-?"]);
             let titles: Vec<_> = menus().iter().map(|menu| menu.name.to_string()).collect();
             assert_eq!(
                 titles,
@@ -782,6 +794,22 @@ mod tests {
             cx.opened_url().as_deref(),
             Some("https://github.com/andrecarocha/tern#readme")
         );
+    }
+
+    #[gpui::test]
+    fn cmd_question_mark_opens_help(cx: &mut TestAppContext) {
+        let (dir, files) = scratch("help-key", &["a.md"]);
+        cx.update(|cx| {
+            bind_keys(cx);
+            register_app_actions(cx);
+        });
+        let a = open(&files[0], cx);
+        cx.simulate_keystrokes(a.into(), "cmd-?");
+        assert_eq!(
+            cx.opened_url().as_deref(),
+            Some("https://github.com/andrecarocha/tern#readme")
+        );
+        std::fs::remove_dir_all(dir).ok();
     }
 
     fn assert_about_prompt(cx: &mut TestAppContext) {
