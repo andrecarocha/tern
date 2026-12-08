@@ -1064,11 +1064,27 @@ mod tests {
         fs::remove_dir_all(dir).ok();
     }
 
-    fn scratch_dir(name: &str) -> PathBuf {
+    /// A fresh folder under the temp dir, removed on drop even if the test fails.
+    struct ScratchDir(PathBuf);
+
+    impl std::ops::Deref for ScratchDir {
+        type Target = Path;
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).ok();
+        }
+    }
+
+    fn scratch_dir(name: &str) -> ScratchDir {
         let dir = std::env::temp_dir().join(format!("tern-test-{}-{name}", std::process::id()));
         fs::remove_dir_all(&dir).ok();
         fs::create_dir_all(&dir).unwrap();
-        dir
+        ScratchDir(dir)
     }
 
     fn open_append(path: &Path, extra: &str) -> Document {
@@ -1142,7 +1158,6 @@ mod tests {
         );
         assert_eq!(fs::read_to_string(&target).unwrap(), "target edited");
         assert_eq!(fs::read_to_string(&link).unwrap(), "target edited");
-        fs::remove_dir_all(dir).ok();
     }
 
     #[cfg(unix)]
@@ -1161,7 +1176,6 @@ mod tests {
         assert_eq!(fs::read_to_string(&b).unwrap(), "shared via a");
         assert_eq!(fs::metadata(&a).unwrap().nlink(), 2);
         assert_eq!(dir_entries(&dir), ["a.md", "b.md"]);
-        fs::remove_dir_all(dir).ok();
     }
 
     #[test]
@@ -1174,7 +1188,6 @@ mod tests {
 
         assert_eq!(fs::read_to_string(&path).unwrap(), "text more");
         assert_eq!(dir_entries(&dir).len(), 1);
-        fs::remove_dir_all(dir).ok();
     }
 
     #[cfg(unix)]
@@ -1208,7 +1221,6 @@ mod tests {
             "shared edited"
         );
         assert!(d.is_dirty());
-        fs::remove_dir_all(dir).ok();
     }
 
     #[cfg(target_os = "macos")]
@@ -1222,13 +1234,14 @@ mod tests {
         set_flags(&path, libc::UF_IMMUTABLE);
         let mut d = open_append(&path, " more");
 
-        assert!(d.save().is_err());
-        assert_eq!(dir_entries(&dir), ["locked.md"]);
-
+        let first = d.save();
+        let entries = dir_entries(&dir);
         set_flags(&path, 0);
+
+        assert!(first.is_err());
+        assert_eq!(entries, ["locked.md"]);
         d.save().unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "text more");
-        fs::remove_dir_all(dir).ok();
     }
 
     #[cfg(target_os = "macos")]
@@ -1248,7 +1261,6 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(entries, ["keep.md"]);
         assert_eq!(fs::read_to_string(&path).unwrap(), "text");
-        fs::remove_dir_all(dir).ok();
     }
 
     #[cfg(target_os = "macos")]
@@ -1274,7 +1286,6 @@ mod tests {
         let listing = acl_listing(&path);
         assert!(listing.contains("deny chown"), "ACL lost: {listing}");
         assert_eq!(fs::read_to_string(&path).unwrap(), "text more");
-        fs::remove_dir_all(dir).ok();
     }
 
     #[cfg(target_os = "macos")]
@@ -1301,7 +1312,6 @@ mod tests {
             );
         }
         assert_eq!(dir_entries(&dir), ["new.md", "note.md"]);
-        fs::remove_dir_all(dir).ok();
     }
 
     #[cfg(target_os = "macos")]
@@ -1341,7 +1351,6 @@ mod tests {
             new_acl.contains("inherited deny delete"),
             "new file lost the folder's ACL: {new_acl}"
         );
-        fs::remove_dir_all(dir).ok();
     }
 
     #[cfg(unix)]
@@ -1368,7 +1377,6 @@ mod tests {
         symlink("missing-dir/new.md", &orphan).unwrap();
         assert!(Document::from_text("text").save_as(&orphan).is_err());
         assert!(is_link(&orphan));
-        fs::remove_dir_all(dir).ok();
     }
 
     #[cfg(unix)]
@@ -1396,7 +1404,6 @@ mod tests {
         assert_eq!(meta.gid(), gid);
         assert_eq!(meta.permissions().mode() & 0o7777, 0o640);
         assert_eq!(fs::read_to_string(&path).unwrap(), "text more");
-        fs::remove_dir_all(dir).ok();
     }
 
     #[cfg(target_os = "macos")]
@@ -1418,7 +1425,6 @@ mod tests {
     fn save_keeps_the_hidden_flag() {
         let dir = scratch_dir("hidden");
         assert_save_keeps_the_hidden_flag(&dir);
-        fs::remove_dir_all(dir).ok();
     }
 
     /// An exFAT disk image mounted at the path it holds, detached on drop.
@@ -1427,51 +1433,57 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     impl ExfatVolume {
-        fn mount(dir: &Path) -> Option<Self> {
-            use std::process::Command;
-            let succeeds = |command: &mut Command| command.status().is_ok_and(|s| s.success());
+        fn mount(dir: &Path) -> Result<Self, String> {
             let image = dir.join("exfat.dmg");
             let mount_point = dir.join("exfat");
             fs::create_dir(&mount_point).unwrap();
-            let mounted = succeeds(
-                Command::new("/usr/bin/hdiutil")
-                    .args(["create", "-quiet", "-size", "16m", "-fs", "ExFAT"])
-                    .arg(&image),
-            ) && succeeds(
-                Command::new("/usr/bin/hdiutil")
-                    .args(["attach", "-quiet", "-nobrowse", "-mountpoint"])
-                    .arg(&mount_point)
-                    .arg(&image),
-            );
-            mounted.then_some(Self(mount_point))
+            hdiutil(&["create", "-size", "16m", "-fs", "ExFAT"], &[&image])?;
+            hdiutil(
+                &["attach", "-nobrowse", "-mountpoint"],
+                &[&mount_point, &image],
+            )?;
+            Ok(Self(mount_point))
         }
     }
 
     #[cfg(target_os = "macos")]
     impl Drop for ExfatVolume {
         fn drop(&mut self) {
-            std::process::Command::new("/usr/bin/hdiutil")
-                .args(["detach", "-quiet", "-force"])
-                .arg(&self.0)
-                .status()
-                .ok();
+            if let Err(err) = hdiutil(&["detach", "-force"], &[&self.0]) {
+                eprintln!("{err}");
+            }
         }
+    }
+
+    /// Runs hdiutil with its output captured, so it stays out of the test output.
+    #[cfg(target_os = "macos")]
+    fn hdiutil(args: &[&str], paths: &[&Path]) -> Result<(), String> {
+        let output = std::process::Command::new("/usr/bin/hdiutil")
+            .args(args)
+            .args(paths)
+            .output()
+            .map_err(|err| format!("hdiutil {args:?}: {err}"))?;
+        if output.status.success() {
+            return Ok(());
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        Err(format!("hdiutil {args:?} failed: {}", stderr.trim()))
     }
 
     #[cfg(target_os = "macos")]
     #[test]
     fn save_keeps_the_hidden_flag_on_exfat() {
         let dir = scratch_dir("hidden-exfat");
-        let Some(volume) = ExfatVolume::mount(&dir) else {
-            eprintln!(
-                "save_keeps_the_hidden_flag_on_exfat skipped: hdiutil could not mount an image"
-            );
-            fs::remove_dir_all(dir).ok();
-            return;
+        let volume = match ExfatVolume::mount(&dir) {
+            Ok(volume) => volume,
+            // libtest hides this message when the test passes, so CI fails instead.
+            Err(err) if std::env::var_os("CI").is_none() => {
+                eprintln!("save_keeps_the_hidden_flag_on_exfat skipped: {err}");
+                return;
+            }
+            Err(err) => panic!("{err}"),
         };
         assert_save_keeps_the_hidden_flag(&volume.0);
-        drop(volume);
-        fs::remove_dir_all(dir).ok();
     }
 
     #[cfg(unix)]
@@ -1490,7 +1502,6 @@ mod tests {
             assert_eq!(after, mode, "mode {mode:o} became {after:o}");
             assert_eq!(fs::read_to_string(&path).unwrap(), "text more");
         }
-        fs::remove_dir_all(dir).ok();
     }
 
     #[cfg(target_os = "macos")]
@@ -1545,6 +1556,5 @@ mod tests {
         assert_eq!(meta.created().unwrap(), old);
         assert!(meta.modified().unwrap() > old);
         assert_eq!(fs::read_to_string(&path).unwrap(), "text more");
-        fs::remove_dir_all(dir).ok();
     }
 }
