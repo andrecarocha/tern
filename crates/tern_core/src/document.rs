@@ -92,20 +92,16 @@ impl Document {
 
     /// Like `save`, except that a different file already at `path` is
     /// replaced by a new file, as Save As does in other Mac apps: its hard
-    /// links keep the old text, and none of its metadata carries over.
+    /// links keep the old text, and none of its metadata carries over. The
+    /// document moves to `path` only once the write succeeds.
     pub fn save_as(&mut self, path: impl Into<PathBuf>) -> io::Result<()> {
         let path = path.into();
-        let same_file = self
-            .path
-            .as_deref()
-            .is_some_and(|current| same_target(current, &path));
-        self.path = Some(path.clone());
-        let existing = if same_file {
-            Existing::Keep
-        } else {
-            Existing::Replace
+        let existing = match &self.path {
+            Some(current) if same_file(current, &path) => Existing::Keep,
+            _ => Existing::Replace,
         };
         write_file(&path, &self.buffer, existing)?;
+        self.path = Some(path);
         self.saved_version = self.version;
         Ok(())
     }
@@ -598,8 +594,28 @@ enum Existing {
     Replace,
 }
 
-fn same_target(a: &Path, b: &Path) -> bool {
-    matches!((resolve_symlinks(a), resolve_symlinks(b)), (Ok(a), Ok(b)) if a == b)
+/// Whether `a` and `b` name one file, through symlinks, `..`, firmlinks or
+/// hard links. Equal resolved paths count even when the file's metadata
+/// cannot be read, so that file is never replaced.
+fn same_file(a: &Path, b: &Path) -> bool {
+    let (Ok(a), Ok(b)) = (resolve_symlinks(a), resolve_symlinks(b)) else {
+        return false;
+    };
+    a == b || same_inode(&a, &b)
+}
+
+#[cfg(unix)]
+fn same_inode(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    matches!(
+        (fs::metadata(a), fs::metadata(b)),
+        (Ok(a), Ok(b)) if (a.dev(), a.ino()) == (b.dev(), b.ino())
+    )
+}
+
+#[cfg(not(unix))]
+fn same_inode(_: &Path, _: &Path) -> bool {
+    false
 }
 
 /// Writes the buffer to the file `path` names. A file with one link gets a
@@ -1595,7 +1611,10 @@ mod tests {
             assert_eq!(meta.nlink(), 2, "{case}");
             assert_eq!(xattr(&a, name).as_deref(), Some(&b"keep me"[..]), "{case}");
             assert!(
-                fs::symlink_metadata(&link).unwrap().file_type().is_symlink(),
+                fs::symlink_metadata(&link)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
                 "{case}"
             );
         }
@@ -1641,11 +1660,14 @@ mod tests {
             chmod(&["+a", &format!("everyone deny {denied}")], &path);
 
             let saved = d.save();
+            let saved_as = d.save_as(&path);
             let entries = dir_entries(&dir);
             chmod(&["-N"], &path);
 
-            let err = saved.expect_err(denied);
-            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{denied}");
+            for result in [saved, saved_as] {
+                let err = result.expect_err(denied);
+                assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{denied}");
+            }
             assert_eq!(entries, ["hidden.md"], "{denied}");
             assert_eq!(fs::read_to_string(&path).unwrap(), "text", "{denied}");
             assert_eq!(
