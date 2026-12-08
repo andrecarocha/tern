@@ -16,7 +16,7 @@ use gpui::{
     PathPromptOptions, PromptLevel, SystemMenuType, TitlebarOptions, WindowBounds, WindowHandle,
     WindowId, WindowOptions, actions, point, prelude::*, px, size,
 };
-use tern_core::{CopyReason, Document, Recovered, RecoverySlot, RecoveryStore};
+use tern_core::{CopyReason, Document, Recovered, RecoveryScan, RecoverySlot, RecoveryStore};
 
 use crate::editor::*;
 use crate::workspace::{CloseOutcome, Workspace};
@@ -108,27 +108,27 @@ fn recovery_dir() -> Option<PathBuf> {
 /// Recovery runs first, so opening a recovered file activates its recovered
 /// window instead of reading the file into a second one.
 fn launch(recovery: Option<PathBuf>, paths: Vec<PathBuf>, cx: &mut App) {
-    let recovered = recovery
+    let scan = recovery
         .map(|dir| enable_recovery(dir, cx))
         .unwrap_or_default();
-    let reopened = reopen(recovered, cx);
+    let reopened = reopen(scan.recovered, cx);
     open_paths(paths, cx);
     if workspaces(cx).next().is_none() {
         open_untitled(cx);
     }
-    announce_recovered(&reopened, cx);
+    announce_recovered(&reopened, scan.skipped, cx);
 }
 
 /// Turn on autosave into `dir` for every window opened from now on, and
 /// return what the last session left there.
-fn enable_recovery(dir: PathBuf, cx: &mut App) -> Vec<Recovered> {
+fn enable_recovery(dir: PathBuf, cx: &mut App) -> RecoveryScan {
     let store = RecoveryStore::new(dir);
-    let recovered = store.recover().unwrap_or_else(|err| {
+    let scan = store.recover().unwrap_or_else(|err| {
         log::error!("couldn't read the recovery folder: {err}");
-        Vec::new()
+        RecoveryScan::default()
     });
     cx.set_global(Recovery(store));
-    recovered
+    scan
 }
 
 /// A window `reopen` showed: the name of its file (or Untitled), and why the
@@ -159,10 +159,24 @@ fn reopen(recovered: Vec<Recovered>, cx: &mut App) -> Vec<Reopened> {
         .collect()
 }
 
-/// One alert about what `reopen` brought back; nothing if it was empty.
-fn announce_recovered(reopened: &[Reopened], cx: &mut App) {
+/// One alert about what `reopen` brought back and how many snapshots
+/// (`skipped`) recovery left on disk for the next launch; nothing if both
+/// are empty.
+fn announce_recovered(reopened: &[Reopened], skipped: usize, cx: &mut App) {
+    let (documents, them) = match skipped {
+        1 => ("unsaved document", "it"),
+        _ => ("unsaved documents", "them"),
+    };
+    let retry = format!("Tern keeps {them} and tries again at the next launch.");
     let message = match reopened {
-        [] => return,
+        [] if skipped == 0 => return,
+        [] => {
+            let message = match skipped {
+                1 => "Tern couldn’t reopen an unsaved document.".to_owned(),
+                n => format!("Tern couldn’t reopen {n} {documents}."),
+            };
+            return alert(PromptLevel::Warning, &message, &retry, cx);
+        }
         [one] => format!("Tern recovered unsaved changes to “{}”.", one.name),
         all => format!("Tern recovered unsaved changes to {} documents.", all.len()),
     };
@@ -215,6 +229,9 @@ fn announce_recovered(reopened: &[Reopened], cx: &mut App) {
     }
     if reopened.iter().any(|r| r.copy.is_some()) {
         detail += " Saving a copy asks for a new name.";
+    }
+    if skipped > 0 {
+        detail += &format!(" {skipped} more {documents} couldn’t be reopened now. {retry}");
     }
     alert(PromptLevel::Info, &message, &detail, cx);
 }
@@ -972,7 +989,7 @@ mod tests {
         let store = RecoveryStore::new(&recovery);
         let Recovered {
             mut document, slot, ..
-        } = store.recover().unwrap().remove(0);
+        } = store.recover().unwrap().recovered.remove(0);
         document.insert("more ");
         assert!(slot.capture(&document).unwrap().write().unwrap());
         drop((store, slot));
@@ -1006,6 +1023,70 @@ mod tests {
         cx.simulate_prompt_answer("Ok");
         assert_eq!(shown(cx), [(None, "draft".to_owned(), true)]);
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[gpui::test]
+    fn snapshots_that_cannot_be_reopened_now_are_announced_and_come_back_later(
+        cx: &mut TestAppContext,
+    ) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (dir, _) = scratch("restore-skipped", &[]);
+        let recovery = dir.join("recovery");
+        leave_snapshot(&recovery, None, "one");
+        leave_snapshot(&recovery, None, "two");
+        // A folder Tern can read but not write, so it can't take them now.
+        let mode = |mode| std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(&recovery, mode(0o500)).unwrap();
+
+        cx.update(|cx| launch(Some(recovery.clone()), Vec::new(), cx));
+        cx.run_until_parked();
+        let (message, detail) = cx.pending_prompt().expect("an alert about the skipped");
+        assert_eq!(message, "Tern couldn’t reopen 2 unsaved documents.");
+        assert_eq!(
+            detail,
+            "Tern keeps them and tries again at the next launch."
+        );
+        cx.simulate_prompt_answer("Ok");
+        assert_eq!(shown(cx), [(None, String::new(), false)]);
+        assert_eq!(snapshots(&recovery), ["one", "two"]);
+
+        std::fs::set_permissions(&recovery, mode(0o700)).unwrap();
+        cx.update(|cx| launch(Some(recovery.clone()), Vec::new(), cx));
+        cx.run_until_parked();
+        let (message, _) = cx.pending_prompt().expect("a recovery alert");
+        assert_eq!(message, "Tern recovered unsaved changes to 2 documents.");
+        cx.simulate_prompt_answer("Ok");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[gpui::test]
+    fn the_recovery_alert_counts_snapshots_left_for_the_next_launch(cx: &mut TestAppContext) {
+        let reopened = |name: &str| Reopened {
+            name: name.to_owned(),
+            copy: None,
+        };
+        cx.update(|cx| announce_recovered(&[reopened("a.md")], 1, cx));
+        cx.run_until_parked();
+        let (message, detail) = cx.pending_prompt().expect("a recovery alert");
+        assert_eq!(message, "Tern recovered unsaved changes to “a.md”.");
+        assert_eq!(
+            detail,
+            "Save to keep them. Files on disk stay as they were until you do. 1 more \
+             unsaved document couldn’t be reopened now. Tern keeps it and tries again at \
+             the next launch."
+        );
+        cx.simulate_prompt_answer("Ok");
+
+        cx.update(|cx| announce_recovered(&[], 1, cx));
+        cx.run_until_parked();
+        let (message, detail) = cx.pending_prompt().expect("an alert about the skipped");
+        assert_eq!(message, "Tern couldn’t reopen an unsaved document.");
+        assert_eq!(detail, "Tern keeps it and tries again at the next launch.");
+        cx.simulate_prompt_answer("Ok");
+
+        cx.update(|cx| announce_recovered(&[], 0, cx));
+        cx.run_until_parked();
+        assert!(!cx.has_pending_prompt());
     }
 
     #[gpui::test]

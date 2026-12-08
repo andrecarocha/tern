@@ -16,4 +16,4 @@ pub mod table;
 pub use buffer::Buffer;
 pub use document::{Document, Selection};
 pub use history::EditKind;
-pub use recovery::{CopyReason, Draft, Recovered, RecoverySlot, RecoveryStore};
+pub use recovery::{CopyReason, Draft, Recovered, RecoveryScan, RecoverySlot, RecoveryStore};
