@@ -145,7 +145,7 @@ pub struct Editor {
     /// The editor has focus in the key window. Blinking only runs then, so
     /// background windows don't redraw.
     has_keyboard: bool,
-    _focus_subscriptions: [Subscription; 2],
+    _keyboard_subscriptions: [Subscription; 3],
 }
 
 #[derive(Clone)]
@@ -299,12 +299,17 @@ impl Editor {
         cx: &mut Context<Self>,
     ) -> Self {
         let focus_handle = cx.focus_handle();
-        let focus_subscriptions = [
-            cx.on_focus_in(&focus_handle, window, |editor, _, cx| {
-                editor.set_has_keyboard(true, cx)
+        // A window that is key when it opens sends its first focus-in before
+        // these focus listeners are active, so activation re-reads the state too.
+        let keyboard_subscriptions = [
+            cx.on_focus_in(&focus_handle, window, |editor, window, cx| {
+                editor.sync_keyboard(window, cx)
             }),
-            cx.on_focus_out(&focus_handle, window, |editor, _, _, cx| {
-                editor.set_has_keyboard(false, cx)
+            cx.on_focus_out(&focus_handle, window, |editor, _, window, cx| {
+                editor.sync_keyboard(window, cx)
+            }),
+            cx.observe_window_activation(window, |editor, window, cx| {
+                editor.sync_keyboard(window, cx)
             }),
         ];
         Self {
@@ -331,7 +336,7 @@ impl Editor {
             blink_epoch: 0,
             _blink_task: None,
             has_keyboard: false,
-            _focus_subscriptions: focus_subscriptions,
+            _keyboard_subscriptions: keyboard_subscriptions,
         }
     }
 
@@ -408,10 +413,17 @@ impl Editor {
         cx.notify();
     }
 
-    fn set_has_keyboard(&mut self, has_keyboard: bool, cx: &mut Context<Self>) {
-        self.has_keyboard = has_keyboard;
-        self.pause_blink(cx);
-        cx.notify();
+    fn sync_keyboard(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let has_keyboard = self.has_keyboard_in(window);
+        if has_keyboard != self.has_keyboard {
+            self.has_keyboard = has_keyboard;
+            self.pause_blink(cx);
+            cx.notify();
+        }
+    }
+
+    fn has_keyboard_in(&self, window: &Window) -> bool {
+        window.is_window_active() && self.focus_handle.is_focused(window)
     }
 
     fn pause_blink(&mut self, cx: &mut Context<Self>) {
@@ -1202,7 +1214,7 @@ impl Editor {
     /// The caret shows only with the keyboard and no selection. The selection
     /// grays out without the keyboard, like other macOS text views.
     fn selection_look(&self, window: &Window) -> SelectionLook {
-        let has_keyboard = window.is_window_active() && self.focus_handle.is_focused(window);
+        let has_keyboard = self.has_keyboard_in(window);
         SelectionLook {
             caret: has_keyboard
                 && self.cursor_visible
