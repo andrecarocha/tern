@@ -752,7 +752,8 @@ fn has_other_hard_links(_meta: &fs::Metadata) -> bool {
 fn copy_group_and_mode(meta: &fs::Metadata, file: &fs::File, target: &Path) {
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
     let mut mode = meta.permissions().mode() & 0o7777;
-    if let Err(err) = std::os::unix::fs::fchown(file, None, Some(meta.gid())) {
+    let same_group = file.metadata().is_ok_and(|new| new.gid() == meta.gid());
+    if !same_group && let Err(err) = std::os::unix::fs::fchown(file, None, Some(meta.gid())) {
         warn_not_kept("group", target, &err);
         // The new file belongs to a different group, which must not inherit the old group's access.
         mode &= !0o070;
@@ -798,7 +799,10 @@ mod macos {
         if unsafe { libc::fstatfs(file.as_raw_fd(), volume.as_mut_ptr()) } != 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(unsafe { volume.assume_init() }.f_flags)
+        let flags = unsafe { volume.assume_init() }.f_flags;
+        #[cfg(test)]
+        let flags = super::tests::volume_flags_override(flags);
+        Ok(flags)
     }
 
     /// Saves rewrite ACLs only on local volumes. On a network volume, smbfs
@@ -1140,6 +1144,22 @@ mod tests {
     }
 
     #[cfg(target_os = "macos")]
+    thread_local! {
+        static ON_NETWORK_VOLUME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// Makes every volume look like a network volume to saves on this thread
+    /// while `ON_NETWORK_VOLUME` is set.
+    #[cfg(target_os = "macos")]
+    pub(super) fn volume_flags_override(flags: u32) -> u32 {
+        if ON_NETWORK_VOLUME.get() {
+            flags & !(libc::MNT_LOCAL as u32)
+        } else {
+            flags
+        }
+    }
+
+    #[cfg(target_os = "macos")]
     fn set_flags(path: &Path, flags: u32) {
         use std::os::unix::ffi::OsStrExt as _;
         let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
@@ -1212,9 +1232,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn failed_in_place_save_keeps_the_new_text_in_a_file_named_in_the_error() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
         let dir = scratch_dir("hardlink-fail");
         let a = dir.join("a.md");
         fs::write(&a, "shared").unwrap();
+        fs::set_permissions(&a, fs::Permissions::from_mode(0o600)).unwrap();
         fs::hard_link(&a, dir.join("b.md")).unwrap();
         let mut d = open_append(&a, " edited");
 
@@ -1235,10 +1257,10 @@ mod tests {
             err.to_string().contains(&copies[0]),
             "error does not name the copy: {err}"
         );
-        assert_eq!(
-            fs::read_to_string(dir.join(&copies[0])).unwrap(),
-            "shared edited"
-        );
+        let copy = dir.join(&copies[0]);
+        assert_eq!(fs::read_to_string(&copy).unwrap(), "shared edited");
+        let mode = fs::metadata(&copy).unwrap().mode() & 0o777;
+        assert_eq!(mode, 0o600, "the copy of a private file is {mode:o}");
         assert!(d.is_dirty());
     }
 
@@ -1383,6 +1405,48 @@ mod tests {
         assert!(!macos::manages_acls(local & !(libc::MNT_LOCAL as u32)));
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn saves_on_a_network_volume_leave_the_inherited_acl_alone() {
+        let dir = scratch_dir("acl-network");
+        let path = dir.join("note.md");
+        fs::write(&path, "text").unwrap();
+        chmod(
+            &["+a", "everyone deny chown,file_inherit,only_inherit"],
+            &dir,
+        );
+
+        ON_NETWORK_VOLUME.set(true);
+        let saved = open_append(&path, " more").save();
+        ON_NETWORK_VOLUME.set(false);
+
+        saved.unwrap();
+        let listing = acl_listing(&path);
+        assert!(
+            listing.contains("inherited deny chown"),
+            "save rewrote the ACL on a network volume: {listing}"
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), "text more");
+        assert_eq!(dir_entries(&dir), ["note.md"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_through_a_symlink_loop_fails_and_keeps_both_links() {
+        use std::os::unix::fs::symlink;
+        let is_link = |path: &Path| fs::symlink_metadata(path).unwrap().file_type().is_symlink();
+        let dir = scratch_dir("symlink-loop");
+        let a = dir.join("a.md");
+        let b = dir.join("b.md");
+        symlink("b.md", &a).unwrap();
+        symlink("a.md", &b).unwrap();
+
+        assert!(Document::from_text("text").save_as(&a).is_err());
+
+        assert!(is_link(&a) && is_link(&b));
+        assert_eq!(dir_entries(&dir), ["a.md", "b.md"]);
+    }
+
     #[cfg(unix)]
     #[test]
     fn save_through_a_dangling_symlink_creates_the_target_and_keeps_the_link() {
@@ -1437,24 +1501,24 @@ mod tests {
     }
 
     #[cfg(target_os = "macos")]
-    fn assert_save_keeps_the_hidden_flag(dir: &Path) {
+    fn assert_save_keeps_flags(dir: &Path, kept: u32) {
         use std::os::macos::fs::MetadataExt as _;
         let path = dir.join("hidden.md");
         fs::write(&path, "text").unwrap();
-        set_flags(&path, libc::UF_HIDDEN);
+        set_flags(&path, kept);
 
         open_append_save(&path, " more");
 
         let flags = fs::metadata(&path).unwrap().st_flags();
-        assert_ne!(flags & libc::UF_HIDDEN, 0, "hidden flag lost: {flags:#x}");
+        assert_eq!(flags & kept, kept, "flags lost: {flags:#x}");
         assert_eq!(fs::read_to_string(&path).unwrap(), "text more");
     }
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn save_keeps_the_hidden_flag() {
+    fn save_keeps_the_hidden_and_nodump_flags() {
         let dir = scratch_dir("hidden");
-        assert_save_keeps_the_hidden_flag(&dir);
+        assert_save_keeps_flags(&dir, libc::UF_HIDDEN | libc::UF_NODUMP);
     }
 
     /// An exFAT disk image mounted at the path it holds, detached on drop.
@@ -1513,7 +1577,7 @@ mod tests {
             }
             Err(err) => panic!("{err}"),
         };
-        assert_save_keeps_the_hidden_flag(&volume.0);
+        assert_save_keeps_flags(&volume.0, libc::UF_HIDDEN);
     }
 
     #[cfg(unix)]
