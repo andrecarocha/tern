@@ -170,7 +170,9 @@ table cache key.
   was edited after the folder went. A session that never wrote makes no
   folder. A snapshot that launch can't read, lock or move, or whose session's
   lock file can't be opened, is logged and left for a later launch, and the
-  others still open. The launch alert says how many were left. The folder is 0700 and its files 0600.
+  others still open. The launch alert says how many were left. If listing the
+  folder fails partway, the files it didn't reach stay for a later launch and
+  the alert says so. The folder is 0700 and its files 0600.
 
 ## Threading
 

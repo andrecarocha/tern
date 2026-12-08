@@ -82,9 +82,9 @@ impl RecoveryStore {
     /// instead of writing the file. Invalid files are left on disk, since a
     /// newer Tern may own them. A snapshot that can't be read, locked or moved
     /// now, or whose Tern's lock file can't be opened, is left for a later
-    /// launch and counted in `skipped`. Leftover temp
-    /// files are deleted.
-    /// Never opens the user's files.
+    /// launch and counted in `skipped`. If the listing fails partway, the
+    /// files it didn't reach stay on disk and `incomplete` is set. Leftover
+    /// temp files are deleted. Never opens the user's files.
     pub fn recover(&self) -> io::Result<RecoveryScan> {
         let entries = match fs::read_dir(&self.session.dir) {
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
@@ -92,23 +92,37 @@ impl RecoveryStore {
             }
             entries => entries?,
         };
-        self.recover_from(
-            entries
-                .flatten()
-                .filter_map(|entry| entry.file_name().into_string().ok()),
-        )
+        // Names that aren't UTF-8 aren't Tern's: it names its files in hex.
+        self.recover_from(entries.filter_map(|entry| match entry {
+            Ok(entry) => entry.file_name().into_string().ok().map(Ok),
+            Err(err) => Some(Err(err)),
+        }))
     }
 
     /// `recover` over `names`, the folder's entries in the order `read_dir`
     /// yields them. That listing is not a snapshot: other Terns create and
     /// rename files while it runs.
-    fn recover_from(&self, names: impl IntoIterator<Item = String>) -> io::Result<RecoveryScan> {
+    fn recover_from(
+        &self,
+        names: impl IntoIterator<Item = io::Result<String>>,
+    ) -> io::Result<RecoveryScan> {
         let dir = &self.session.dir;
         let mut live = HashMap::new();
         let mut found = Vec::new();
         let mut leftovers = Vec::new();
         let mut skipped = 0;
+        let mut incomplete = false;
         for name in names {
+            // std's `ReadDir` ends after an error, so the rest of the folder
+            // goes unseen.
+            let name = match name {
+                Ok(name) => name,
+                Err(err) => {
+                    log::error!("couldn't list the whole recovery folder: {err}");
+                    incomplete = true;
+                    continue;
+                }
+            };
             // A staged lock exists before its session's `.lock` does, so it
             // says nothing about whether that session is running.
             if name.ends_with(STAGED_LOCK_SUFFIX) {
@@ -227,7 +241,11 @@ impl RecoveryStore {
         for leftover in leftovers {
             fs::remove_file(leftover).ok();
         }
-        Ok(RecoveryScan { recovered, skipped })
+        Ok(RecoveryScan {
+            recovered,
+            skipped,
+            incomplete,
+        })
     }
 }
 
@@ -240,6 +258,9 @@ pub struct RecoveryScan {
     /// whose lock couldn't be opened. They stay on disk for the next launch.
     /// One another Tern took is not counted.
     pub skipped: usize,
+    /// Whether listing the folder failed partway. The snapshots it didn't
+    /// reach, if any, stay on disk for the next launch and aren't counted.
+    pub incomplete: bool,
 }
 
 /// One running Tern's claim on the files named after it.
@@ -405,14 +426,20 @@ fn liveness(dir: &Path, session: &str) -> Liveness {
             log::error!("couldn't check the recovery session {session}: {err}");
             Liveness::Unknown
         }
-        Ok(file) => probed(try_lock(&file, Lock::Shared)),
+        Ok(file) => {
+            let lock = try_lock(&file, Lock::Shared);
+            if let Err(err) = &lock {
+                log::warn!("couldn't probe the recovery session {session}: {err}");
+            }
+            probed(lock)
+        }
     }
 }
 
 /// What a shared lock on a session's lock file says. Shared, so two launches
 /// probing one dead session at once don't take each other's probe for the
-/// running Tern. An error counts as running and isn't reported: `ENOLCK` on
-/// a local disk can hit a running Tern's lock for a moment.
+/// running Tern. An error counts as running and isn't counted as skipped:
+/// `ENOLCK` on a local disk can hit a running Tern's lock for a moment.
 fn probed(lock: io::Result<bool>) -> Liveness {
     match lock {
         Ok(true) => Liveness::Gone,
@@ -1473,7 +1500,11 @@ mod tests {
         );
         let scanner = RecoveryStore::new(&dir);
         assert!(
-            scanner.recover_from(listing).unwrap().recovered.is_empty(),
+            scanner
+                .recover_from(listing.map(Ok))
+                .unwrap()
+                .recovered
+                .is_empty(),
             "the other Tern is running"
         );
         assert_eq!(snapshot_texts(&dir), ["draft"]);
@@ -2039,12 +2070,13 @@ mod tests {
         let second_scan = std::cell::RefCell::new(None);
         let listing = [older.clone(), newer.clone()].into_iter().chain(
             std::iter::once_with(|| {
-                *second_scan.borrow_mut() = Some(second.recover_from([newer.clone()]).unwrap());
+                *second_scan.borrow_mut() =
+                    Some(second.recover_from([newer.clone()].map(Ok)).unwrap());
                 None
             })
             .flatten(),
         );
-        let first_scan = first.recover_from(listing).unwrap();
+        let first_scan = first.recover_from(listing.map(Ok)).unwrap();
         let second_scan = second_scan.into_inner().unwrap();
 
         assert_eq!(
@@ -2064,7 +2096,7 @@ mod tests {
 
         // A third that listed both before they were taken finds them gone.
         let third = RecoveryStore::new(&recovery)
-            .recover_from([older, newer])
+            .recover_from([older, newer].map(Ok))
             .unwrap();
         assert!(third.recovered.is_empty());
         assert_eq!(third.skipped, 0);
@@ -2109,7 +2141,7 @@ mod tests {
                 })
                 .flatten(),
             );
-        let first_scan = first.recover_from(listing).unwrap();
+        let first_scan = first.recover_from(listing.map(Ok)).unwrap();
         let second_scan = second.recover().unwrap();
 
         assert_eq!(
@@ -2208,19 +2240,67 @@ mod tests {
         use std::os::unix::fs::PermissionsExt as _;
         let dir = folder("unopenable-lock");
         let first = RecoveryStore::new(&dir);
-        let slot = first.slot();
-        assert!(slot.capture(&edited("draft")).unwrap().write().unwrap());
+        let slots = [first.slot(), first.slot(), first.slot()];
+        for (slot, text) in slots.iter().zip(["one", "two", "three"]) {
+            assert!(slot.capture(&edited(text)).unwrap().write().unwrap());
+        }
+        let temp = dir.join(format!(".{}.ff{TEMP_SUFFIX}", first.session.id));
+        fs::write(&temp, "half written").unwrap();
         let lock = lock_file(&dir, &first.session.id);
         fs::set_permissions(&lock, fs::Permissions::from_mode(0o000)).unwrap();
 
         let scan = RecoveryStore::new(&dir).recover().unwrap();
         fs::set_permissions(&lock, fs::Permissions::from_mode(0o600)).unwrap();
         assert!(scan.recovered.is_empty());
-        assert_eq!(scan.skipped, 1, "the user hears about it");
+        assert_eq!(scan.skipped, 3, "the user hears about each one");
         assert!(lock.exists());
-        assert_eq!(snapshot_texts(&dir), ["draft"]);
-        drop((first, slot));
+        assert!(temp.exists(), "its Tern may still be writing it");
+        assert_eq!(snapshot_texts(&dir), ["one", "three", "two"]);
+        drop((first, slots));
         fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_listing_that_fails_partway_is_reported_and_keeps_the_rest_for_later() {
+        let dir = folder("listing-fails");
+        let crashed = RecoveryStore::new(&dir);
+        for text in ["seen", "unseen"] {
+            assert!(
+                crashed
+                    .slot()
+                    .capture(&edited(text))
+                    .unwrap()
+                    .write()
+                    .unwrap()
+            );
+        }
+        drop(crashed);
+        let [seen, unseen] = <[String; 2]>::try_from(names(&dir)).unwrap();
+
+        // As std's `ReadDir` does, the listing ends after its error.
+        let listing = [Ok(seen), Err(io::Error::other("listing failed"))];
+        let scan = RecoveryStore::new(&dir).recover_from(listing).unwrap();
+        assert!(scan.incomplete, "the user hears about it");
+        assert_eq!(scan.skipped, 0, "how many it missed is unknown");
+        assert_eq!(shown(&scan), [(None, "seen".to_owned(), None)]);
+        assert_eq!(snapshot_texts(&dir), ["seen", "unseen"]);
+        assert!(names(&dir).contains(&unseen), "left for a later launch");
+
+        let later = RecoveryStore::new(&dir).recover().unwrap();
+        assert!(!later.incomplete);
+        assert_eq!(shown(&later), [(None, "unseen".to_owned(), None)]);
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_session_is_named_after_its_process() {
+        let store = RecoveryStore::new(folder("process-id"));
+        let pid = format!("{:x}", std::process::id());
+        assert!(
+            store.session.id.split('-').any(|part| part == pid),
+            "{} names process {pid}, so Terns started at once in other processes don't share it",
+            store.session.id
+        );
     }
 
     #[test]

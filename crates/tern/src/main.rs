@@ -116,7 +116,7 @@ fn launch(recovery: Option<PathBuf>, paths: Vec<PathBuf>, cx: &mut App) {
     if workspaces(cx).next().is_none() {
         open_untitled(cx);
     }
-    announce_recovered(&reopened, scan.skipped, cx);
+    announce_recovered(&reopened, scan.skipped, scan.incomplete, cx);
 }
 
 /// Turn on autosave into `dir` for every window opened from now on, and
@@ -159,23 +159,34 @@ fn reopen(recovered: Vec<Recovered>, cx: &mut App) -> Vec<Reopened> {
         .collect()
 }
 
-/// One alert about what `reopen` brought back and how many snapshots
-/// (`skipped`) recovery left on disk for the next launch; nothing if both
-/// are empty.
-fn announce_recovered(reopened: &[Reopened], skipped: usize, cx: &mut App) {
+/// One alert about what `reopen` brought back, how many snapshots
+/// (`skipped`) recovery left on disk for the next launch, and whether it
+/// couldn't list them all (`incomplete`); nothing if there is nothing to say.
+fn announce_recovered(reopened: &[Reopened], skipped: usize, incomplete: bool, cx: &mut App) {
     let (documents, them) = match skipped {
         1 => ("unsaved document", "it"),
         _ => ("unsaved documents", "them"),
     };
     let retry = format!("Tern keeps {them} and tries again at the next launch.");
+    let unlisted = if incomplete {
+        " Tern couldn’t read the whole recovery folder, so more unsaved documents may be \
+         waiting there for the next launch."
+    } else {
+        ""
+    };
     let message = match reopened {
-        [] if skipped == 0 => return,
+        [] if skipped == 0 && !incomplete => return,
+        [] if skipped == 0 => {
+            let message = "Tern couldn’t read the whole recovery folder.";
+            let detail = "Unsaved documents may be waiting there for the next launch.";
+            return alert(PromptLevel::Warning, message, detail, cx);
+        }
         [] => {
             let message = match skipped {
                 1 => "Tern couldn’t reopen an unsaved document.".to_owned(),
                 n => format!("Tern couldn’t reopen {n} {documents}."),
             };
-            return alert(PromptLevel::Warning, &message, &retry, cx);
+            return alert(PromptLevel::Warning, &message, &(retry + unlisted), cx);
         }
         [one] => format!("Tern recovered unsaved changes to “{}”.", one.name),
         all => format!("Tern recovered unsaved changes to {} documents.", all.len()),
@@ -233,6 +244,7 @@ fn announce_recovered(reopened: &[Reopened], skipped: usize, cx: &mut App) {
     if skipped > 0 {
         detail += &format!(" {skipped} more {documents} couldn’t be reopened now. {retry}");
     }
+    detail += unlisted;
     alert(PromptLevel::Info, &message, &detail, cx);
 }
 
@@ -1065,7 +1077,7 @@ mod tests {
             name: name.to_owned(),
             copy: None,
         };
-        cx.update(|cx| announce_recovered(&[reopened("a.md")], 1, cx));
+        cx.update(|cx| announce_recovered(&[reopened("a.md")], 1, false, cx));
         cx.run_until_parked();
         let (message, detail) = cx.pending_prompt().expect("a recovery alert");
         assert_eq!(message, "Tern recovered unsaved changes to “a.md”.");
@@ -1077,16 +1089,59 @@ mod tests {
         );
         cx.simulate_prompt_answer("Ok");
 
-        cx.update(|cx| announce_recovered(&[], 1, cx));
+        cx.update(|cx| announce_recovered(&[], 1, false, cx));
         cx.run_until_parked();
         let (message, detail) = cx.pending_prompt().expect("an alert about the skipped");
         assert_eq!(message, "Tern couldn’t reopen an unsaved document.");
         assert_eq!(detail, "Tern keeps it and tries again at the next launch.");
         cx.simulate_prompt_answer("Ok");
 
-        cx.update(|cx| announce_recovered(&[], 0, cx));
+        cx.update(|cx| announce_recovered(&[], 0, false, cx));
         cx.run_until_parked();
         assert!(!cx.has_pending_prompt());
+    }
+
+    #[gpui::test]
+    fn the_recovery_alert_says_when_it_couldnt_read_the_whole_folder(cx: &mut TestAppContext) {
+        let unlisted = "Tern couldn’t read the whole recovery folder, so more unsaved \
+                        documents may be waiting there for the next launch.";
+        let reopened = Reopened {
+            name: "a.md".to_owned(),
+            copy: None,
+        };
+        cx.update(|cx| announce_recovered(&[reopened], 1, true, cx));
+        cx.run_until_parked();
+        let (message, detail) = cx.pending_prompt().expect("a recovery alert");
+        assert_eq!(message, "Tern recovered unsaved changes to “a.md”.");
+        assert_eq!(
+            detail,
+            format!(
+                "Save to keep them. Files on disk stay as they were until you do. 1 more \
+                 unsaved document couldn’t be reopened now. Tern keeps it and tries again at \
+                 the next launch. {unlisted}"
+            )
+        );
+        cx.simulate_prompt_answer("Ok");
+
+        cx.update(|cx| announce_recovered(&[], 2, true, cx));
+        cx.run_until_parked();
+        let (message, detail) = cx.pending_prompt().expect("an alert about the skipped");
+        assert_eq!(message, "Tern couldn’t reopen 2 unsaved documents.");
+        assert_eq!(
+            detail,
+            format!("Tern keeps them and tries again at the next launch. {unlisted}")
+        );
+        cx.simulate_prompt_answer("Ok");
+
+        cx.update(|cx| announce_recovered(&[], 0, true, cx));
+        cx.run_until_parked();
+        let (message, detail) = cx.pending_prompt().expect("an alert about the folder");
+        assert_eq!(message, "Tern couldn’t read the whole recovery folder.");
+        assert_eq!(
+            detail,
+            "Unsaved documents may be waiting there for the next launch."
+        );
+        cx.simulate_prompt_answer("Ok");
     }
 
     #[gpui::test]
