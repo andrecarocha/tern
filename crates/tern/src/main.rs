@@ -204,13 +204,13 @@ fn announce_recovered(reopened: &[Reopened], cx: &mut App) {
         [] => {}
         [name] => {
             detail += &format!(
-                " The changes to “{name}” were already a recovered copy, so they open as \
-                 “{name} (recovered)” again."
+                " The changes to “{name}” were already a recovered copy, or Tern couldn’t \
+                 check the file when they were made, so they open as “{name} (recovered)”."
             )
         }
         _ => {
-            detail += " Changes that were already recovered copies open as “(recovered)” \
-                       copies again."
+            detail += " Changes that were already recovered copies, or made when Tern \
+                       couldn’t check the file, open as “(recovered)” copies."
         }
     }
     if reopened.iter().any(|r| r.copy.is_some()) {
@@ -984,8 +984,9 @@ mod tests {
         assert_eq!(
             detail,
             "Save to keep them. Files on disk stay as they were until you do. The changes \
-             to “a.md” were already a recovered copy, so they open as “a.md (recovered)” \
-             again. Saving a copy asks for a new name."
+             to “a.md” were already a recovered copy, or Tern couldn’t check the file when \
+             they were made, so they open as “a.md (recovered)”. Saving a copy asks for a \
+             new name."
         );
         cx.simulate_prompt_answer("Ok");
         assert_eq!(shown(cx), [(None, "more typed, disk a".to_owned(), true)]);

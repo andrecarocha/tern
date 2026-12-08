@@ -825,4 +825,21 @@ mod tests {
         assert_eq!(snapshots(&dir), ["draft"]);
         std::fs::remove_dir_all(dir).ok();
     }
+
+    #[gpui::test]
+    fn quit_after_a_deleted_folder_writes_every_snapshot_again(cx: &mut TestAppContext) {
+        let dir = recovery_folder("ws-quit-deleted");
+        let store = RecoveryStore::new(&dir);
+        let one = autosaving(Document::new(), &store, cx);
+        let two = autosaving(Document::new(), &store, cx);
+        type_text(one, "window one", cx);
+        type_text(two, "window two", cx);
+        advance(2., cx);
+        assert_eq!(snapshots(&dir), ["window one", "window two"]);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+        cx.update(|cx| cx.shutdown());
+        assert_eq!(snapshots(&dir), ["window one", "window two"]);
+        std::fs::remove_dir_all(dir).ok();
+    }
 }

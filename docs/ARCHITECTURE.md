@@ -132,7 +132,8 @@ table cache key.
   update, so no edit can land between them. Any Cancel aborts the whole quit.
 - **Known gap.** GPUI doesn't implement `applicationShouldTerminate:`, so a
   quit that AppKit starts itself (Dock menu Quit, logging out) skips the
-  prompt. The quit flush below still keeps the unsaved text.
+  prompt. The quit flush below still keeps the unsaved text, even if the
+  recovery folder was deleted.
 - **Crash recovery.** Each window owns a `RecoverySlot` in the recovery
   folder (`~/Library/Application Support/Tern/Recovery`, or
   `TERN_RECOVERY_DIR`). About 2 s after an edit, the window clones its rope
@@ -160,7 +161,11 @@ table cache key.
   counts as gone, as on non-Unix systems. If the folder is deleted while Tern
   runs, the next snapshot write finds its lock file gone or replaced, makes
   the folder again, locks again, and writes every window's snapshot again,
-  edited since or not. The folder is 0700 and its files 0600.
+  edited since or not. A write that has nothing new to save checks too, so
+  the quit flush puts every snapshot back even when no window was edited
+  after the folder went. A session that never wrote makes no folder. A
+  snapshot that launch can't lock or move is logged and left for a later
+  launch, and the others still open. The folder is 0700 and its files 0600.
 
 ## Threading
 

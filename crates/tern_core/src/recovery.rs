@@ -74,7 +74,9 @@ impl RecoveryStore {
     /// did when the snapshot was taken and no newer snapshot binds to it;
     /// otherwise it comes back as an unbound copy, so ⌘S asks for a path
     /// instead of writing the file. Invalid files are skipped and left on
-    /// disk, since a newer Tern may own them. Leftover temp files are deleted.
+    /// disk, since a newer Tern may own them. So is a snapshot that can't be
+    /// locked or moved now, for a later launch. Leftover temp files are
+    /// deleted.
     /// Never opens the user's files.
     pub fn recover(&self) -> io::Result<Vec<Recovered>> {
         let entries = match fs::read_dir(&self.session.dir) {
@@ -143,7 +145,11 @@ impl RecoveryStore {
             .collect();
         let mut recovered = Vec::new();
         for ((_, name, snapshot), binds) in found.into_iter().zip(binds.into_iter().rev()) {
-            self.session.claim()?;
+            // A snapshot that can't be taken now stays for the next launch.
+            if let Err(err) = self.session.claim() {
+                log::error!("couldn't lock the recovery folder to take {name}: {err}");
+                continue;
+            }
             let copy = match &snapshot.path {
                 Some(path) if !binds => Some(if snapshot.stamp.is_none() {
                     CopyReason::WasCopy
@@ -160,9 +166,13 @@ impl RecoveryStore {
                 floor: body.version,
                 on_disk: Some((body, self.session.generation.load(Ordering::Acquire))),
             });
-            match fs::rename(dir.join(name), slot.file()) {
+            match fs::rename(dir.join(&name), slot.file()) {
                 Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-                moved => moved?,
+                Err(err) => {
+                    log::error!("couldn't take the recovery snapshot {name}: {err}");
+                    continue;
+                }
+                Ok(()) => {}
             }
             recovered.push(Recovered {
                 document,
@@ -212,6 +222,21 @@ impl Session {
             self.generation.fetch_add(1, Ordering::AcqRel);
         }
         Ok(())
+    }
+
+    /// If this session has written and its folder was deleted since, make
+    /// the folder again, lock again, and write every snapshot again. A
+    /// session that never wrote has nothing to lose and makes no folder.
+    fn recheck(self: &Arc<Self>) -> io::Result<()> {
+        let wrote = self
+            .lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some();
+        if wrote {
+            self.claim()?;
+        }
+        self.restore()
     }
 
     /// Write every snapshot again that was written before the folder was last
@@ -536,20 +561,20 @@ impl Draft {
     /// Make this draft the snapshot on disk, atomically, and return whether it
     /// wrote one. Writes nothing when a write or discard at or above its
     /// version already happened. A draft with no file to save to and no text
-    /// has nothing to recover, so it removes the snapshot instead. If the
-    /// folder was deleted since this session's last write, every other
-    /// window's snapshot is written again too. Blocking I/O, including an
-    /// fsync per snapshot.
+    /// has nothing to recover, so it removes the snapshot instead. Either way,
+    /// if the folder was deleted since this session's last write, every
+    /// window's snapshot is written again, so a quit with nothing edited since
+    /// still leaves them. Blocking I/O, including an fsync per snapshot.
     pub fn write(self) -> io::Result<bool> {
-        if self.body.version <= self.slot.state().floor {
-            return Ok(false);
-        }
-        if !self.body.bound && self.body.text.len_bytes() == 0 {
-            return self.slot.discard(self.body.version).map(|()| false);
-        }
         let session = self.slot.session.clone();
-        let wrote = self.stage().and_then(|temp| self.commit(temp));
-        let restored = session.restore();
+        let wrote = if self.body.version <= self.slot.state().floor {
+            Ok(false)
+        } else if !self.body.bound && self.body.text.len_bytes() == 0 {
+            self.slot.discard(self.body.version).map(|()| false)
+        } else {
+            self.stage().and_then(|temp| self.commit(temp))
+        };
+        let restored = session.recheck();
         let wrote = wrote?;
         restored.map(|()| wrote)
     }
@@ -1632,5 +1657,145 @@ mod tests {
             assert_eq!(mode(&file), 0o600, "{file:?}");
         }
         fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn a_write_at_the_floor_after_a_deleted_folder_brings_every_snapshot_back() {
+        let dir = folder("deleted-floor");
+        let store = RecoveryStore::new(&dir);
+        let (one, two) = (store.slot(), store.slot());
+        let (first, second) = (edited("window one"), edited("window two"));
+        assert!(one.capture(&first).unwrap().write().unwrap());
+        assert!(two.capture(&second).unwrap().write().unwrap());
+
+        // Nothing edited since, as at a quit right after the folder went.
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(!one.capture(&first).unwrap().write().unwrap());
+        assert_eq!(snapshot_texts(&dir), ["window one", "window two"]);
+
+        drop((store, one, two));
+        let mut recovered = texts(&dir);
+        recovered.sort();
+        assert_eq!(recovered, ["window one", "window two"]);
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_write_at_the_floor_in_a_session_that_never_wrote_makes_no_folder() {
+        let dir = folder("floor-unwritten");
+        let slot = RecoveryStore::new(&dir).slot();
+        let document = edited("draft");
+        slot.discard(document.version()).unwrap();
+        assert!(!slot.capture(&document).unwrap().write().unwrap());
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn a_discarded_snapshot_stays_gone_after_a_deleted_folder() {
+        let dir = folder("deleted-discarded");
+        let store = RecoveryStore::new(&dir);
+        let saved = store.slot();
+        let document = edited("saved text");
+        assert!(saved.capture(&document).unwrap().write().unwrap());
+        saved.discard(document.version()).unwrap();
+
+        fs::remove_dir_all(&dir).unwrap();
+        let other = store.slot();
+        assert!(other.capture(&edited("other")).unwrap().write().unwrap());
+        assert_eq!(snapshot_texts(&dir), ["other"]);
+        fs::remove_dir_all(dir).ok();
+    }
+
+    /// A slot with `v1` written, then the folder deleted and locked again,
+    /// and a rewrite of `v1` staged but not yet committed.
+    fn a_rewrite_of_v1_staged(
+        test: &str,
+    ) -> (
+        PathBuf,
+        RecoveryStore,
+        RecoverySlot,
+        Document,
+        Body,
+        PathBuf,
+    ) {
+        let dir = folder(test);
+        let store = RecoveryStore::new(&dir);
+        let slot = store.slot();
+        let mut document = edited("v1");
+        assert!(slot.capture(&document).unwrap().write().unwrap());
+        let v1 = Body::of(&document);
+
+        fs::remove_dir_all(&dir).unwrap();
+        store.session.claim().unwrap();
+        let temp = slot.stage(&v1).unwrap();
+        document.insert(" v2");
+        (dir, store, slot, document, v1, temp)
+    }
+
+    #[test]
+    fn a_rewrite_staged_before_a_newer_write_does_not_replace_it() {
+        let (dir, store, slot, document, v1, temp) = a_rewrite_of_v1_staged("rewrite-vs-write");
+        assert!(slot.capture(&document).unwrap().write().unwrap());
+
+        let generation = store.session.generation.load(Ordering::Acquire);
+        assert!(!slot.commit(v1, temp, Some(generation)).unwrap());
+        assert_eq!(snapshot_texts(&dir), ["v1 v2"]);
+        assert!(!names(&dir).iter().any(|name| name.ends_with(TEMP_SUFFIX)));
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_rewrite_staged_before_a_discard_does_not_bring_the_text_back() {
+        let (dir, store, slot, document, v1, temp) = a_rewrite_of_v1_staged("rewrite-vs-discard");
+        slot.discard(document.version()).unwrap();
+
+        let generation = store.session.generation.load(Ordering::Acquire);
+        assert!(!slot.commit(v1, temp, Some(generation)).unwrap());
+        assert!(names(&dir).is_empty(), "no snapshot and no temp left");
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_rewrite_of_an_older_body_does_not_replace_the_snapshot_it_lost() {
+        let dir = folder("rewrite-older-body");
+        let store = RecoveryStore::new(&dir);
+        let slot = store.slot();
+        let mut document = edited("v1");
+        assert!(slot.capture(&document).unwrap().write().unwrap());
+        let v1 = Body::of(&document);
+        document.insert(" v2");
+        assert!(slot.capture(&document).unwrap().write().unwrap());
+
+        fs::remove_dir_all(&dir).unwrap();
+        store.session.claim().unwrap();
+        let temp = slot.stage(&v1).unwrap();
+        let generation = store.session.generation.load(Ordering::Acquire);
+        assert!(!slot.commit(v1, temp, Some(generation)).unwrap());
+        store.session.restore().unwrap();
+        assert_eq!(snapshot_texts(&dir), ["v1 v2"]);
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_snapshot_that_cannot_be_moved_is_skipped_and_the_rest_still_come_back() {
+        let dir = folder("unmovable");
+        let dead = RecoveryStore::new(&dir);
+        for text in ["first", "second"] {
+            assert!(dead.slot().capture(&edited(text)).unwrap().write().unwrap());
+        }
+        drop(dead);
+        let left = names(&dir);
+
+        let store = RecoveryStore::new(&dir);
+        // The second snapshot's new name is taken by a folder, so its rename fails.
+        fs::create_dir(dir.join(format!("{}.1{SUFFIX}", store.session.id))).unwrap();
+        let recovered = store.recover().unwrap();
+        let recovered: Vec<String> = recovered.iter().map(|r| r.document.text()).collect();
+        assert_eq!(recovered, ["first"]);
+        assert!(
+            dir.join(&left[1]).exists(),
+            "the second stays for the next launch"
+        );
+        fs::remove_dir_all(dir).ok();
     }
 }

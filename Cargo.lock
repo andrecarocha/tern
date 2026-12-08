@@ -5617,6 +5617,7 @@ name = "tern_core"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "log",
  "proptest",
  "pulldown-cmark",
  "ropey",

@@ -7,6 +7,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+log.workspace = true
 ropey.workspace = true
 pulldown-cmark.workspace = true
 unicode-segmentation.workspace = true
