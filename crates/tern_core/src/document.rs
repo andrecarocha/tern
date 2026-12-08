@@ -690,7 +690,9 @@ fn same_inode(_: &Path, _: &Path) -> bool {
 /// With `check`, the write stops with [`SaveError::ChangedOnDisk`] when the
 /// file no longer matches `disk`, checked just before the file is replaced or
 /// overwritten. Each write to the file updates `disk` from the open handle,
-/// since a stat of the path could see another app's later write.
+/// since a stat of the path could see another app's later write. The stamp is
+/// taken after the rename because FAT32 and exFAT give an empty file a new
+/// inode number when it is renamed.
 fn write_file(
     path: &Path,
     buffer: &Buffer,
@@ -714,9 +716,8 @@ fn write_file(
     write_text(&mut temp.file, buffer)?;
     let Some(meta) = &original else {
         temp.file.sync_all()?;
-        let stamp = DiskStamp::of(&temp.file.metadata()?);
         temp.rename_to(&target)?;
-        *disk = Some(stamp);
+        *disk = temp.file.metadata().ok().map(|meta| DiskStamp::of(&meta));
         #[cfg(target_os = "macos")]
         macos::set_acl(inherited_acl, &temp.file, &target);
         return Ok(());
@@ -731,10 +732,9 @@ fn write_file(
     // After the attributes, because a read-only mode blocks writing xattrs.
     copy_group_and_mode(meta, &temp.file, &target);
     temp.file.sync_all()?;
-    let stamp = DiskStamp::of(&temp.file.metadata()?);
     ensure_unchanged(&target, expected)?;
     temp.rename_to(&target)?;
-    *disk = Some(stamp);
+    *disk = temp.file.metadata().ok().map(|meta| DiskStamp::of(&meta));
     #[cfg(target_os = "macos")]
     macos::copy_flags_and_acl(meta, acl, &temp.file, &target);
     Ok(())
@@ -1295,10 +1295,8 @@ mod tests {
     }
 
     /// A fresh directory holding `note.md` with `text`.
-    fn scratch(test: &str, text: &str) -> (PathBuf, PathBuf) {
-        let dir = std::env::temp_dir().join(format!("tern-{test}-{}", std::process::id()));
-        fs::remove_dir_all(&dir).ok();
-        fs::create_dir_all(&dir).unwrap();
+    fn scratch(test: &str, text: &str) -> (ScratchDir, PathBuf) {
+        let dir = scratch_dir(test);
         let path = dir.join("note.md");
         fs::write(&path, text).unwrap();
         (dir, path)
@@ -1328,7 +1326,7 @@ mod tests {
             fs::read_to_string(&path).unwrap(),
             "original\nadded elsewhere\n"
         );
-        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "no temp file left");
+        assert_eq!(fs::read_dir(&*dir).unwrap().count(), 1, "no temp file left");
         assert!(d.is_dirty());
 
         d.save_force().unwrap();
@@ -1340,7 +1338,6 @@ mod tests {
             fs::read_to_string(&path).unwrap(),
             "original\nmy edit\nnext\n"
         );
-        fs::remove_dir_all(dir).ok();
     }
 
     #[cfg(unix)]
@@ -1359,12 +1356,11 @@ mod tests {
 
         assert!(matches!(d.save(), Err(SaveError::ChangedOnDisk)));
         assert_eq!(fs::read_to_string(&path).unwrap(), "two\n");
-        fs::remove_dir_all(dir).ok();
     }
 
     #[test]
     fn save_notices_a_same_size_write_in_place() {
-        let (dir, path) = scratch("rewritten-in-place", "teh cat\n");
+        let (_dir, path) = scratch("rewritten-in-place", "teh cat\n");
         let mut d = Document::open(&path).unwrap();
         let opened = fs::metadata(&path).unwrap().modified().unwrap();
         let mut file = fs::File::options().write(true).open(&path).unwrap();
@@ -1377,19 +1373,17 @@ mod tests {
 
         assert!(matches!(d.save(), Err(SaveError::ChangedOnDisk)));
         assert_eq!(fs::read_to_string(&path).unwrap(), "the cat\n");
-        fs::remove_dir_all(dir).ok();
     }
 
     #[test]
     fn saving_twice_without_outside_changes_succeeds() {
-        let (dir, path) = scratch("save-twice", "a\n");
+        let (_dir, path) = scratch("save-twice", "a\n");
         let mut d = Document::open(&path).unwrap();
         append(&mut d, "b\n");
         d.save().unwrap();
         append(&mut d, "c\n");
         d.save().unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "a\nb\nc\n");
-        fs::remove_dir_all(dir).ok();
     }
 
     #[test]
@@ -1402,7 +1396,6 @@ mod tests {
         append(&mut d, "more\n");
         d.save().unwrap();
         assert_eq!(fs::read_to_string(&other).unwrap(), "old\nmore\n");
-        fs::remove_dir_all(dir).ok();
     }
 
     #[test]
@@ -1414,7 +1407,37 @@ mod tests {
         append(&mut d, "more\n");
         d.save().unwrap();
         assert_eq!(fs::read_to_string(&other).unwrap(), "old\nmore\n");
-        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn save_notices_an_outside_change_after_save_as_to_a_new_file() {
+        let (dir, path) = scratch("save-as-new-changed", "old\n");
+        let other = dir.join("other.md");
+        let mut d = Document::open(&path).unwrap();
+        d.save_as(&other).unwrap();
+        fs::write(&other, "old\nadded elsewhere\n").unwrap();
+        append(&mut d, "more\n");
+
+        assert!(matches!(d.save(), Err(SaveError::ChangedOnDisk)));
+        assert_eq!(
+            fs::read_to_string(&other).unwrap(),
+            "old\nadded elsewhere\n"
+        );
+    }
+
+    #[test]
+    fn save_notices_a_write_in_place_that_keeps_the_modified_time() {
+        let (_dir, path) = scratch("resized-in-place", "one\n");
+        let mut d = Document::open(&path).unwrap();
+        let opened = fs::metadata(&path).unwrap().modified().unwrap();
+        let mut file = fs::File::options().append(true).open(&path).unwrap();
+        file.write_all(b"two\n").unwrap();
+        file.set_modified(opened).unwrap();
+        drop(file);
+        append(&mut d, "mine\n");
+
+        assert!(matches!(d.save(), Err(SaveError::ChangedOnDisk)));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "one\ntwo\n");
     }
 
     #[cfg(unix)]
@@ -1435,7 +1458,6 @@ mod tests {
             "a\nb\nadded elsewhere\n"
         );
         assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
-        fs::remove_dir_all(dir).ok();
     }
 
     #[cfg(unix)]
@@ -1450,7 +1472,6 @@ mod tests {
         append(&mut d, "c\n");
         d.save().unwrap();
         assert_eq!(fs::read_to_string(&b).unwrap(), "a\nb\nc\n");
-        fs::remove_dir_all(dir).ok();
     }
 
     #[cfg(unix)]
@@ -1467,10 +1488,9 @@ mod tests {
 
         assert!(matches!(d.save(), Err(SaveError::ChangedOnDisk)));
         assert_eq!(fs::read_to_string(&a).unwrap(), "a\nb\nadded elsewhere\n");
-        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2, "no temp file left");
+        assert_eq!(fs::read_dir(&*dir).unwrap().count(), 2, "no temp file left");
         d.save_force().unwrap();
         assert_eq!(fs::read_to_string(&b).unwrap(), "a\nb\nc\n");
-        fs::remove_dir_all(dir).ok();
     }
 
     #[test]
@@ -2409,34 +2429,38 @@ mod tests {
         assert_eq!(xattr(&untagged, encoding), None);
     }
 
-    /// An exFAT disk image mounted at the path it holds, detached on drop.
+    /// `hdiutil create` options for each file system the tests mount.
     #[cfg(target_os = "macos")]
-    struct ExfatVolume(PathBuf);
+    const EXFAT: &[&str] = &["-size", "16m", "-fs", "ExFAT"];
+    /// FAT32 needs a volume larger than 32 MB.
+    #[cfg(target_os = "macos")]
+    const FAT32: &[&str] = &["-size", "40m", "-fs", "MS-DOS FAT32"];
+
+    /// A disk image mounted at the path it holds, detached on drop.
+    #[cfg(target_os = "macos")]
+    struct DiskImage(PathBuf);
 
     #[cfg(target_os = "macos")]
-    impl ExfatVolume {
-        fn mount(dir: &Path) -> Result<Self, String> {
-            hdiutil(
-                &["create", "-size", "16m", "-fs", "ExFAT"],
-                &[&dir.join("exfat.dmg")],
-            )?;
+    impl DiskImage {
+        fn mount(dir: &Path, format: &[&str]) -> Result<Self, String> {
+            hdiutil(&[&["create"], format].concat(), &[&dir.join("disk.dmg")])?;
             Self::attach(dir)
         }
 
         /// Mounts the image `mount` created in `dir`.
         fn attach(dir: &Path) -> Result<Self, String> {
-            let mount_point = dir.join("exfat");
+            let mount_point = dir.join("volume");
             fs::create_dir_all(&mount_point).unwrap();
             hdiutil(
                 &["attach", "-nobrowse", "-mountpoint"],
-                &[&mount_point, &dir.join("exfat.dmg")],
+                &[&mount_point, &dir.join("disk.dmg")],
             )?;
             Ok(Self(mount_point))
         }
     }
 
     #[cfg(target_os = "macos")]
-    impl Drop for ExfatVolume {
+    impl Drop for DiskImage {
         fn drop(&mut self) {
             if hdiutil(&["detach"], &[&self.0]).is_ok() {
                 return;
@@ -2462,11 +2486,11 @@ mod tests {
         Err(format!("hdiutil {args:?} failed: {}", stderr.trim()))
     }
 
-    /// Mounts an exFAT image in `dir`, or returns None after printing why a
-    /// test skips when hdiutil cannot mount one outside CI.
+    /// Mounts an image of `format` in `dir`, or returns None after printing
+    /// why a test skips when hdiutil cannot mount one outside CI.
     #[cfg(target_os = "macos")]
-    fn exfat_or_skip(dir: &Path, test: &str) -> Option<ExfatVolume> {
-        match ExfatVolume::mount(dir) {
+    fn volume_or_skip(dir: &Path, format: &[&str], test: &str) -> Option<DiskImage> {
+        match DiskImage::mount(dir, format) {
             Ok(volume) => Some(volume),
             // libtest hides this message when the test passes, so CI fails instead.
             Err(err) if std::env::var_os("CI").is_none() => {
@@ -2481,7 +2505,8 @@ mod tests {
     #[test]
     fn save_keeps_the_hidden_flag_on_exfat() {
         let dir = scratch_dir("hidden-exfat");
-        let Some(volume) = exfat_or_skip(&dir, "save_keeps_the_hidden_flag_on_exfat") else {
+        let Some(volume) = volume_or_skip(&dir, EXFAT, "save_keeps_the_hidden_flag_on_exfat")
+        else {
             return;
         };
         assert_save_keeps_flags(&volume.0, libc::UF_HIDDEN);
@@ -2497,7 +2522,7 @@ mod tests {
         let (one, two) = (dir.join("one"), dir.join("two"));
         fs::create_dir(&one).unwrap();
         fs::create_dir(&two).unwrap();
-        let Some(volume) = exfat_or_skip(&one, TEST) else {
+        let Some(volume) = volume_or_skip(&one, EXFAT, TEST) else {
             return;
         };
         fs::write(volume.0.join("a.md"), "mine").unwrap();
@@ -2505,9 +2530,9 @@ mod tests {
         // An exFAT file's inode number follows where its data sits on the
         // disk, so a copy of the image holds a file with the same number as
         // long as neither is rewritten.
-        fs::copy(one.join("exfat.dmg"), two.join("exfat.dmg")).unwrap();
-        let first = ExfatVolume::attach(&one).unwrap();
-        let second = ExfatVolume::attach(&two).unwrap();
+        fs::copy(one.join("disk.dmg"), two.join("disk.dmg")).unwrap();
+        let first = DiskImage::attach(&one).unwrap();
+        let second = DiskImage::attach(&two).unwrap();
         let a = first.0.join("a.md");
         let target = second.0.join("a.md");
         let (meta_a, meta_target) = (fs::metadata(&a).unwrap(), fs::metadata(&target).unwrap());
@@ -2521,6 +2546,37 @@ mod tests {
         assert_eq!(fs::read_to_string(&target).unwrap(), "mine edited");
         let flags = fs::metadata(&target).unwrap().st_flags();
         assert_eq!(flags & libc::UF_HIDDEN, 0, "flags kept: {flags:#x}");
+    }
+
+    /// FAT32 and exFAT give an empty file a new inode number when it is
+    /// renamed, so a save of empty text must not read as an outside change.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn saving_again_after_saving_an_empty_file_on_fat_volumes_succeeds() {
+        const TEST: &str = "saving_again_after_saving_an_empty_file_on_fat_volumes_succeeds";
+        for (name, format) in [("fat32", FAT32), ("exfat", EXFAT)] {
+            let dir = scratch_dir(&format!("empty-{name}"));
+            let Some(volume) = volume_or_skip(&dir, format, TEST) else {
+                continue;
+            };
+            let path = volume.0.join("new.md");
+            let save = |d: &mut Document, step: &str| {
+                d.save()
+                    .unwrap_or_else(|err| panic!("{name}, {step}: {err:?}"));
+            };
+
+            let mut d = Document::new();
+            d.save_as(&path).unwrap();
+            d.insert("typed\n");
+            save(&mut d, "save after save_as of an empty file");
+            d.select_all();
+            d.backspace();
+            save(&mut d, "save of empty text");
+            d.insert("again\n");
+            save(&mut d, "save after saving empty text");
+
+            assert_eq!(fs::read_to_string(&path).unwrap(), "again\n", "{name}");
+        }
     }
 
     #[cfg(unix)]
