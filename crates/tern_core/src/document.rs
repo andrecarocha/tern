@@ -597,9 +597,10 @@ fn write_file(path: &Path, buffer: &Buffer) -> io::Result<()> {
         temp.file.sync_all()?;
         return overwrite_in_place(&target, buffer, temp);
     }
-    copy_group_and_mode(meta, &temp.file, &target);
     #[cfg(target_os = "macos")]
     let acl = macos::copy_attributes(meta, &temp.file, &target);
+    // After the attributes, because a read-only mode blocks writing xattrs.
+    copy_group_and_mode(meta, &temp.file, &target);
     temp.file.sync_all()?;
     temp.rename_to(&target)?;
     #[cfg(target_os = "macos")]
@@ -719,7 +720,7 @@ impl TempFile {
 
     fn keep(mut self) -> PathBuf {
         self.remove_on_drop = false;
-        std::mem::take(&mut self.path)
+        self.path.clone()
     }
 }
 
@@ -960,7 +961,10 @@ mod macos {
         };
         let err = io::Error::last_os_error();
         if rc != 0 && err.raw_os_error() != Some(libc::ENOATTR) {
-            warn_not_kept("text encoding", target, &err);
+            eprintln!(
+                "tern: could not update the text encoding of {}: {err}",
+                target.display()
+            );
         }
     }
 }
