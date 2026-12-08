@@ -1439,6 +1439,21 @@ mod tests {
     }
 
     #[test]
+    fn save_as_of_an_edited_document_leaves_it_clean() {
+        let dir = scratch_dir("save-as-clean");
+        let path = dir.join("a.md");
+        fs::write(&path, "old").unwrap();
+        let mut d = Document::open(&path).unwrap();
+        d.insert("new ");
+        assert!(d.is_dirty());
+
+        d.save_as(dir.join("b.md")).unwrap();
+
+        assert!(!d.is_dirty());
+        assert_eq!(fs::read_to_string(dir.join("b.md")).unwrap(), "new old");
+    }
+
+    #[test]
     fn save_works_for_the_longest_file_name() {
         let dir = scratch_dir("long-name");
         let path = dir.join(format!("{}.md", "n".repeat(252)));
