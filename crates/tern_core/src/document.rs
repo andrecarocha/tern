@@ -1573,6 +1573,25 @@ mod tests {
         assert_eq!(fs::read_to_string(&c).unwrap(), "draft again");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn untitled_save_as_onto_a_hard_linked_file_replaces_it_with_a_new_file() {
+        use std::os::unix::fs::MetadataExt as _;
+        let dir = scratch_dir("untitled-save-as-hardlink");
+        let a = dir.join("a.md");
+        let b = dir.join("b.md");
+        fs::write(&a, "old").unwrap();
+        fs::hard_link(&a, &b).unwrap();
+        let mut d = Document::from_text("draft");
+
+        d.save_as(&a).unwrap();
+
+        assert_eq!(fs::read_to_string(&a).unwrap(), "draft");
+        assert_eq!(fs::read_to_string(&b).unwrap(), "old");
+        assert_eq!(fs::metadata(&a).unwrap().nlink(), 1);
+        assert_eq!(d.path(), Some(a.as_path()));
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn save_as_to_another_name_of_its_own_file_keeps_the_file() {
@@ -1661,7 +1680,11 @@ mod tests {
             fs::hard_link(&b, &c).unwrap();
             let mut d = open_append(&a, " edited");
             fs::remove_file(&a).unwrap();
-            if gone == "self-symlink" {
+            if gone == "deleted" {
+                d.save().unwrap();
+                assert_eq!(fs::read_to_string(&a).unwrap(), "mine edited");
+                fs::remove_file(&a).unwrap();
+            } else {
                 symlink("a.md", &a).unwrap();
             }
 
@@ -2086,13 +2109,20 @@ mod tests {
     #[cfg(target_os = "macos")]
     impl ExfatVolume {
         fn mount(dir: &Path) -> Result<Self, String> {
-            let image = dir.join("exfat.dmg");
+            hdiutil(
+                &["create", "-size", "16m", "-fs", "ExFAT"],
+                &[&dir.join("exfat.dmg")],
+            )?;
+            Self::attach(dir)
+        }
+
+        /// Mounts the image `mount` created in `dir`.
+        fn attach(dir: &Path) -> Result<Self, String> {
             let mount_point = dir.join("exfat");
-            fs::create_dir(&mount_point).unwrap();
-            hdiutil(&["create", "-size", "16m", "-fs", "ExFAT"], &[&image])?;
+            fs::create_dir_all(&mount_point).unwrap();
             hdiutil(
                 &["attach", "-nobrowse", "-mountpoint"],
-                &[&mount_point, &image],
+                &[&mount_point, &dir.join("exfat.dmg")],
             )?;
             Ok(Self(mount_point))
         }
@@ -2101,6 +2131,9 @@ mod tests {
     #[cfg(target_os = "macos")]
     impl Drop for ExfatVolume {
         fn drop(&mut self) {
+            if hdiutil(&["detach"], &[&self.0]).is_ok() {
+                return;
+            }
             if let Err(err) = hdiutil(&["detach", "-force"], &[&self.0]) {
                 eprintln!("{err}");
             }
@@ -2157,24 +2190,22 @@ mod tests {
         let (one, two) = (dir.join("one"), dir.join("two"));
         fs::create_dir(&one).unwrap();
         fs::create_dir(&two).unwrap();
-        let Some(first) = exfat_or_skip(&one, TEST) else {
+        let Some(volume) = exfat_or_skip(&one, TEST) else {
             return;
         };
-        let Some(second) = exfat_or_skip(&two, TEST) else {
-            return;
-        };
+        fs::write(volume.0.join("a.md"), "mine").unwrap();
+        drop(volume);
+        // An exFAT file's inode number follows where its data sits on the
+        // disk, so a copy of the image holds a file with the same number as
+        // long as neither is rewritten.
+        fs::copy(one.join("exfat.dmg"), two.join("exfat.dmg")).unwrap();
+        let first = ExfatVolume::attach(&one).unwrap();
+        let second = ExfatVolume::attach(&two).unwrap();
         let a = first.0.join("a.md");
-        fs::write(&a, "mine").unwrap();
-        let inode = fs::metadata(&a).unwrap().st_ino();
-        // Fresh exFAT volumes hand out the same small inode numbers, but
-        // `.fseventsd` can take one first, so look for the match.
-        let target = (0..64)
-            .map(|i| second.0.join(format!("f{i}.md")))
-            .find(|path| {
-                fs::write(path, "old").unwrap();
-                fs::metadata(path).unwrap().st_ino() == inode
-            })
-            .expect("no file on the second volume got the first file's inode number");
+        let target = second.0.join("a.md");
+        let (meta_a, meta_target) = (fs::metadata(&a).unwrap(), fs::metadata(&target).unwrap());
+        assert_eq!(meta_a.st_ino(), meta_target.st_ino());
+        assert_ne!(meta_a.st_dev(), meta_target.st_dev());
         set_flags(&target, libc::UF_HIDDEN);
         let mut d = open_append(&a, " edited");
 
