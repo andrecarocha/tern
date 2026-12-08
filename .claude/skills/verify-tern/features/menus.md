@@ -4,7 +4,7 @@ The standard macOS menus. The Tern menu has About Tern, Services, Hide Tern (⌘
 
 ## Sub-features
 
-- Every item shows its shortcut in the menu.
+- Every item shows its shortcut in the menu, except Tern Help. macOS does not show ⌘? next to Tern Help in the Help menu. A plain AppKit app behaves the same, so this is macOS, not GPUI. The key still works.
 - About Tern shows one sheet with the version on the frontmost Tern window. A second About while it is up adds no second sheet. It brings forward the window that has the sheet, even when another Tern window is in front.
 - ⌘W stays enabled while About is up. If that window closes, the next About shows a new sheet.
 - ⌘M minimizes the frontmost window. ⌃⌘F enters and leaves full screen.
@@ -19,7 +19,7 @@ Click Tern, Window or Help in the menu bar, or press the shortcut.
 
 ## Driving it with tern-drive
 
-The menu dump reads every item, its key equivalent and whether it is enabled, through Accessibility. It opens no menu and triggers nothing:
+Take the dump right after launch, before you open any menu. The menu dump reads every item, its key equivalent and whether it is enabled, through Accessibility. It opens no menu and triggers nothing:
 
 ```sh
 PID=$(cat $TERN_VERIFY_RUN/tern.pid)
@@ -47,7 +47,7 @@ return out
 end tell"
 ```
 
-`mods` is the AX modifier mask: 0 is ⌘ alone, 1 adds ⇧, 2 adds ⌥, 4 adds ⌃. Tern Help reads `? | mods=0`. Hide Others reads `H | mods=2`.
+`mods` is the AX modifier mask: 0 is ⌘ alone, 1 adds ⇧, 2 adds ⌥, 4 adds ⌃. Hide Others reads `H | mods=2`. Tern Help reads `? | mods=0`, but only in a dump taken right after launch, before any menu is opened. Once the Help menu has been opened, macOS clears the key from what Accessibility reports, and the dump shows `missing value` for Tern Help.
 
 Click one menu item without a keystroke:
 
