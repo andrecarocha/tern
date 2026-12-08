@@ -1182,6 +1182,16 @@ mod tests {
     }
 
     #[cfg(target_os = "macos")]
+    fn acl_listing(path: &Path) -> String {
+        let listing = std::process::Command::new("/bin/ls")
+            .arg("-le")
+            .arg(path)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&listing.stdout).into_owned()
+    }
+
+    #[cfg(target_os = "macos")]
     #[test]
     fn save_keeps_the_acl() {
         let dir = scratch_dir("acl-kept");
@@ -1191,14 +1201,76 @@ mod tests {
 
         open_append_save(&path, " more");
 
-        let listing = std::process::Command::new("/bin/ls")
-            .arg("-le")
-            .arg(&path)
-            .output()
-            .unwrap();
-        let listing = String::from_utf8_lossy(&listing.stdout);
+        let listing = acl_listing(&path);
         assert!(listing.contains("deny chown"), "ACL lost: {listing}");
         assert_eq!(fs::read_to_string(&path).unwrap(), "text more");
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn save_keeps_acl_entries_inherited_from_the_folder() {
+        let dir = scratch_dir("acl-inherited");
+        chmod(
+            &["+a", "everyone deny chown,file_inherit,only_inherit"],
+            &dir,
+        );
+        let path = dir.join("note.md");
+        fs::write(&path, "text").unwrap();
+
+        open_append_save(&path, " more");
+        Document::from_text("new")
+            .save_as(dir.join("new.md"))
+            .unwrap();
+
+        for name in ["note.md", "new.md"] {
+            let listing = acl_listing(&dir.join(name));
+            assert!(
+                listing.contains("inherited deny chown"),
+                "{name} lost its inherited ACL: {listing}"
+            );
+        }
+        assert_eq!(dir_entries(&dir), ["new.md", "note.md"]);
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn saves_in_a_folder_whose_files_inherit_deny_delete_leave_no_temp_file() {
+        let dir = scratch_dir("acl-inherit-deny-delete");
+        let old = dir.join("old.md");
+        fs::write(&old, "old").unwrap();
+        chmod(
+            &["+a", "everyone deny delete,file_inherit,only_inherit"],
+            &dir,
+        );
+        let locked = dir.join("locked.md");
+        fs::write(&locked, "locked").unwrap();
+        fs::write(dir.join("a.md"), "shared").unwrap();
+        fs::hard_link(dir.join("a.md"), dir.join("b.md")).unwrap();
+
+        let old_saved = open_append(&old, " more").save();
+        let locked_saved = open_append(&locked, " more").save();
+        let linked_saved = open_append(&dir.join("a.md"), " more").save();
+        let new_saved = Document::from_text("new").save_as(dir.join("new.md"));
+        let entries = dir_entries(&dir);
+        let new_acl = acl_listing(&dir.join("new.md"));
+        for name in &entries {
+            chmod(&["-N"], &dir.join(name));
+        }
+        chmod(&["-N"], &dir);
+
+        assert_eq!(entries, ["a.md", "b.md", "locked.md", "new.md", "old.md"]);
+        old_saved.unwrap();
+        linked_saved.unwrap();
+        new_saved.unwrap();
+        assert!(locked_saved.is_err());
+        assert_eq!(fs::read_to_string(&old).unwrap(), "old more");
+        assert_eq!(fs::read_to_string(dir.join("b.md")).unwrap(), "shared more");
+        assert!(
+            new_acl.contains("inherited deny delete"),
+            "new file lost the folder's ACL: {new_acl}"
+        );
         fs::remove_dir_all(dir).ok();
     }
 
@@ -1258,10 +1330,8 @@ mod tests {
     }
 
     #[cfg(target_os = "macos")]
-    #[test]
-    fn save_keeps_the_hidden_flag() {
+    fn assert_save_keeps_the_hidden_flag(dir: &Path) {
         use std::os::macos::fs::MetadataExt as _;
-        let dir = scratch_dir("hidden");
         let path = dir.join("hidden.md");
         fs::write(&path, "text").unwrap();
         set_flags(&path, libc::UF_HIDDEN);
@@ -1271,6 +1341,66 @@ mod tests {
         let flags = fs::metadata(&path).unwrap().st_flags();
         assert_ne!(flags & libc::UF_HIDDEN, 0, "hidden flag lost: {flags:#x}");
         assert_eq!(fs::read_to_string(&path).unwrap(), "text more");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn save_keeps_the_hidden_flag() {
+        let dir = scratch_dir("hidden");
+        assert_save_keeps_the_hidden_flag(&dir);
+        fs::remove_dir_all(dir).ok();
+    }
+
+    /// An exFAT disk image mounted at the path it holds, detached on drop.
+    #[cfg(target_os = "macos")]
+    struct ExfatVolume(PathBuf);
+
+    #[cfg(target_os = "macos")]
+    impl ExfatVolume {
+        fn mount(dir: &Path) -> Option<Self> {
+            use std::process::Command;
+            let succeeds = |command: &mut Command| command.status().is_ok_and(|s| s.success());
+            let image = dir.join("exfat.dmg");
+            let mount_point = dir.join("exfat");
+            fs::create_dir(&mount_point).unwrap();
+            let mounted = succeeds(
+                Command::new("/usr/bin/hdiutil")
+                    .args(["create", "-quiet", "-size", "16m", "-fs", "ExFAT"])
+                    .arg(&image),
+            ) && succeeds(
+                Command::new("/usr/bin/hdiutil")
+                    .args(["attach", "-quiet", "-nobrowse", "-mountpoint"])
+                    .arg(&mount_point)
+                    .arg(&image),
+            );
+            mounted.then_some(Self(mount_point))
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    impl Drop for ExfatVolume {
+        fn drop(&mut self) {
+            std::process::Command::new("/usr/bin/hdiutil")
+                .args(["detach", "-quiet", "-force"])
+                .arg(&self.0)
+                .status()
+                .ok();
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn save_keeps_the_hidden_flag_on_exfat() {
+        let dir = scratch_dir("hidden-exfat");
+        let Some(volume) = ExfatVolume::mount(&dir) else {
+            eprintln!(
+                "save_keeps_the_hidden_flag_on_exfat skipped: hdiutil could not mount an image"
+            );
+            fs::remove_dir_all(dir).ok();
+            return;
+        };
+        assert_save_keeps_the_hidden_flag(&volume.0);
+        drop(volume);
         fs::remove_dir_all(dir).ok();
     }
 
