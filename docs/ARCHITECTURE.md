@@ -158,8 +158,9 @@ table cache key.
   second Tern on the same folder leaves a running one's snapshots alone. On a
   file system without `flock` (some network mounts), every other session
   counts as gone, as on non-Unix systems. If the folder is deleted while Tern
-  runs, the next snapshot makes it again. The folder is 0700 and its files
-  0600.
+  runs, the next snapshot write finds its lock file gone or replaced, makes
+  the folder again, locks again, and writes every window's snapshot again,
+  edited since or not. The folder is 0700 and its files 0600.
 
 ## Threading
 

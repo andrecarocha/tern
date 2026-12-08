@@ -16,7 +16,7 @@ use std::fs::{self, File};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ropey::Rope;
@@ -48,6 +48,9 @@ impl RecoveryStore {
                 dir: dir.into(),
                 id: format!("{nanos:x}-{:x}", std::process::id()),
                 lock: Mutex::new(None),
+                generation: AtomicU64::new(0),
+                restored: AtomicU64::new(0),
+                slots: Mutex::new(Vec::new()),
             }),
             next: AtomicU64::new(0),
         }
@@ -55,13 +58,13 @@ impl RecoveryStore {
 
     /// A slot with a fresh snapshot file, unique across processes and launches.
     pub fn slot(&self) -> RecoverySlot {
-        self.slot_at(0)
+        self.slot_with(SlotState::default())
     }
 
-    fn slot_at(&self, floor: u64) -> RecoverySlot {
+    fn slot_with(&self, state: SlotState) -> RecoverySlot {
         let n = self.next.fetch_add(1, Ordering::Relaxed);
         let id = format!("{}.{n:x}", self.session.id);
-        RecoverySlot::new(self.session.clone(), id, floor)
+        RecoverySlot::new(self.session.clone(), id, state)
     }
 
     /// Every valid snapshot left by a Tern that is no longer running, as a
@@ -142,7 +145,9 @@ impl RecoveryStore {
         for ((_, name, snapshot), binds) in found.into_iter().zip(binds.into_iter().rev()) {
             self.session.claim()?;
             let copy = match &snapshot.path {
-                Some(path) if !binds => Some(if bound.contains(&canonical(path)) {
+                Some(path) if !binds => Some(if snapshot.stamp.is_none() {
+                    CopyReason::WasCopy
+                } else if bound.contains(&canonical(path)) {
                     CopyReason::NewerSnapshot
                 } else {
                     CopyReason::FileChanged
@@ -150,7 +155,11 @@ impl RecoveryStore {
                 _ => None,
             };
             let document = snapshot.into_document(binds);
-            let slot = self.slot_at(document.version());
+            let body = Body::of(&document);
+            let slot = self.slot_with(SlotState {
+                floor: body.version,
+                on_disk: Some((body, self.session.generation.load(Ordering::Acquire))),
+            });
             match fs::rename(dir.join(name), slot.file()) {
                 Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
                 moved => moved?,
@@ -175,25 +184,60 @@ struct Session {
     id: String,
     /// The locked `.<id>.lock`, from the first file this session writes.
     lock: Mutex<Option<File>>,
+    /// How many times this session found its lock file gone and locked
+    /// again. That happens when the folder was deleted, and every snapshot
+    /// written before it went with the folder.
+    generation: AtomicU64,
+    /// The generation for which every slot's snapshot was written again.
+    restored: AtomicU64,
+    /// Every slot of this session, so their snapshots can be written again.
+    slots: Mutex<Vec<Weak<SlotInner>>>,
 }
 
 impl Session {
-    /// Lock this session before it writes anything, so another Tern never
-    /// sees its files without a held lock.
+    /// Hold the lock on `.<id>.lock` before writing anything, so another Tern
+    /// never sees this session's files without a held lock. If that file is
+    /// missing or is not the one this session holds, the folder was deleted,
+    /// and maybe made again by another Tern: lock again. The old lock is
+    /// released only once the new one is in place.
     fn claim(&self) -> io::Result<()> {
         let mut lock = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
-        if lock.is_none() {
-            *lock = Some(self.new_lock()?);
+        let lost = match &*lock {
+            None => false,
+            Some(held) if held_at(held, &lock_file(&self.dir, &self.id))? => return Ok(()),
+            Some(_) => true,
+        };
+        *lock = Some(self.new_lock()?);
+        if lost {
+            self.generation.fetch_add(1, Ordering::AcqRel);
         }
         Ok(())
     }
 
-    /// Lock again after the folder, and the lock in it, was deleted. The old
-    /// lock is released only once the new one is in place.
-    fn reclaim(&self) -> io::Result<()> {
-        let mut lock = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
-        *lock = Some(self.new_lock()?);
-        Ok(())
+    /// Write every snapshot again that was written before the folder was last
+    /// found deleted, so a window not edited since still has one. Idempotent.
+    fn restore(self: &Arc<Self>) -> io::Result<()> {
+        let generation = self.generation.load(Ordering::Acquire);
+        if self.restored.load(Ordering::Acquire) >= generation {
+            return Ok(());
+        }
+        let slots: Vec<Arc<SlotInner>> = {
+            let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+            slots.retain(|slot| slot.strong_count() > 0);
+            slots.iter().filter_map(Weak::upgrade).collect()
+        };
+        let mut result = Ok(());
+        for inner in slots {
+            let slot = RecoverySlot {
+                session: self.clone(),
+                inner,
+            };
+            result = result.and(slot.rewrite(generation));
+        }
+        if result.is_ok() {
+            self.restored.fetch_max(generation, Ordering::AcqRel);
+        }
+        result
     }
 
     /// A new locked `.<id>.lock`, in a folder made if missing. It is locked
@@ -228,6 +272,23 @@ fn lock_file(dir: &Path, session: &str) -> PathBuf {
     dir.join(format!(".{session}{LOCK_SUFFIX}"))
 }
 
+/// Whether `path` is the file `held` has open.
+#[cfg(unix)]
+fn held_at(held: &File, path: &Path) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt as _;
+    let held = held.metadata()?;
+    match fs::metadata(path) {
+        Ok(meta) => Ok(meta.dev() == held.dev() && meta.ino() == held.ino()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(not(unix))]
+fn held_at(_: &File, path: &Path) -> io::Result<bool> {
+    path.try_exists()
+}
+
 /// Whether the Tern that owns `session` may still be running. A session
 /// without a lock file is gone, since a session locks before it writes.
 fn is_live(dir: &Path, session: &str) -> bool {
@@ -249,25 +310,53 @@ fn try_lock(file: &File) -> io::Result<bool> {
     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
         return Ok(true);
     }
-    lock_failed(io::Error::last_os_error())
+    lock_failed(io::Error::last_os_error(), || on_local_disk(file))
 }
 
 /// What a failed `flock` means: `Ok(false)` if another open file holds the
 /// lock. A file system that can't lock (some network mounts) gives
 /// `Ok(true)`: as without `flock`, every Tern then assumes it is the only one.
+/// `ENOLCK` means that only on a network mount. On a local disk it means the
+/// kernel is out of lock records for now, so it is an error and the next
+/// write tries again.
 #[cfg(unix)]
-fn lock_failed(err: io::Error) -> io::Result<bool> {
-    const NO_LOCKS: [i32; 4] = [libc::ENOTSUP, libc::EOPNOTSUPP, libc::ENOLCK, libc::EBADF];
-    if err.kind() == io::ErrorKind::WouldBlock {
-        Ok(false)
-    } else if err
-        .raw_os_error()
-        .is_some_and(|code| NO_LOCKS.contains(&code))
-    {
-        Ok(true)
-    } else {
-        Err(err)
+fn lock_failed(err: io::Error, on_local_disk: impl FnOnce() -> bool) -> io::Result<bool> {
+    const NO_LOCKS: [i32; 3] = [libc::ENOTSUP, libc::EOPNOTSUPP, libc::EBADF];
+    match err.raw_os_error() {
+        _ if err.kind() == io::ErrorKind::WouldBlock => Ok(false),
+        Some(code) if NO_LOCKS.contains(&code) => Ok(true),
+        Some(libc::ENOLCK) if !on_local_disk() => Ok(true),
+        _ => Err(err),
     }
+}
+
+/// Whether `file` is on a local disk rather than a network mount. If that
+/// can't be told, it counts as local.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn on_local_disk(file: &File) -> bool {
+    use std::os::fd::AsRawFd as _;
+    let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: `fstatfs` writes only into `stat` and only reads the
+    // descriptor, which `file` keeps open.
+    if unsafe { libc::fstatfs(file.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
+        return true;
+    }
+    // SAFETY: `fstatfs` succeeded, so it filled `stat`.
+    let stat = unsafe { stat.assume_init() };
+    #[cfg(target_os = "macos")]
+    return stat.f_flags & libc::MNT_LOCAL as u32 != 0;
+    // Linux has no local flag, so this names the network file systems:
+    // NFS, SMB, CIFS and SMB2.
+    #[cfg(target_os = "linux")]
+    return !matches!(
+        stat.f_type as u32,
+        0x6969 | 0x517B | 0xFF53_4D42 | 0xFE53_4D42
+    );
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
+fn on_local_disk(_: &File) -> bool {
+    true
 }
 
 /// Without `flock`, every Tern assumes it is the only one.
@@ -303,27 +392,48 @@ fn private_file() -> fs::OpenOptions {
 #[derive(Clone, Debug)]
 pub struct RecoverySlot {
     session: Arc<Session>,
-    id: Arc<str>,
-    floor: Arc<Mutex<u64>>,
+    inner: Arc<SlotInner>,
+}
+
+#[derive(Debug)]
+struct SlotInner {
+    id: String,
+    state: Mutex<SlotState>,
+}
+
+#[derive(Debug, Default)]
+struct SlotState {
+    /// The highest version written or discarded.
+    floor: u64,
+    /// What the snapshot file holds, at version `floor`, and the session
+    /// generation it was written in.
+    on_disk: Option<(Body, u64)>,
 }
 
 impl RecoverySlot {
-    fn new(session: Arc<Session>, id: String, floor: u64) -> Self {
-        Self {
-            session,
-            id: id.into(),
-            floor: Arc::new(Mutex::new(floor)),
-        }
+    fn new(session: Arc<Session>, id: String, state: SlotState) -> Self {
+        let inner = Arc::new(SlotInner {
+            id,
+            state: Mutex::new(state),
+        });
+        let mut slots = session.slots.lock().unwrap_or_else(PoisonError::into_inner);
+        slots.retain(|slot| slot.strong_count() > 0);
+        slots.push(Arc::downgrade(&inner));
+        drop(slots);
+        Self { session, inner }
     }
 
     fn file(&self) -> PathBuf {
-        self.session.dir.join(format!("{}{SUFFIX}", self.id))
+        self.session.dir.join(format!("{}{SUFFIX}", self.inner.id))
     }
 
-    /// The floor only ever holds a plain number, so a panic elsewhere while it
-    /// was locked cannot leave it inconsistent.
-    fn floor(&self) -> MutexGuard<'_, u64> {
-        self.floor.lock().unwrap_or_else(PoisonError::into_inner)
+    /// The state changes only through plain assignments, so a panic elsewhere
+    /// while it was locked cannot leave it half changed.
+    fn state(&self) -> MutexGuard<'_, SlotState> {
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The document's unsaved state, or `None` when it is clean. O(1), with no
@@ -331,13 +441,7 @@ impl RecoverySlot {
     pub fn capture(&self, document: &Document) -> Option<Draft> {
         document.is_dirty().then(|| Draft {
             slot: self.clone(),
-            version: document.version(),
-            path: document
-                .path()
-                .or(document.recovered_from())
-                .map(Path::to_path_buf),
-            bound: document.path().is_some(),
-            text: document.buffer().rope().clone(),
+            body: Body::of(document),
         })
     }
 
@@ -345,21 +449,123 @@ impl RecoverySlot {
     /// unless a newer one is already committed, and rejects every later write
     /// at or below that version. Idempotent.
     pub fn discard(&self, through_version: u64) -> io::Result<()> {
-        let mut floor = self.floor();
-        if *floor > through_version {
+        let mut state = self.state();
+        if state.floor > through_version {
             return Ok(());
         }
-        *floor = through_version;
+        state.floor = through_version;
+        state.on_disk = None;
         match fs::remove_file(self.file()) {
             Err(err) if err.kind() != io::ErrorKind::NotFound => Err(err),
             _ => Ok(()),
         }
+    }
+
+    /// Write a complete, synced temp file of `body` next to the snapshot.
+    /// Holds no slot lock, so the main thread never waits on this fsync.
+    fn stage(&self, body: &Body) -> io::Result<PathBuf> {
+        let session = &self.session;
+        session.claim()?;
+        let nonce = NONCE.fetch_add(1, Ordering::Relaxed);
+        let name = format!(".{}.{nonce:x}{TEMP_SUFFIX}", self.inner.id);
+        let temp = session.dir.join(name);
+        let mut written = body.encode_to(&temp);
+        if written
+            .as_ref()
+            .is_err_and(|err| err.kind() == io::ErrorKind::NotFound)
+        {
+            // The folder was deleted, and this session's lock with it.
+            written = session.claim().and_then(|()| body.encode_to(&temp));
+        }
+        if written.is_err() {
+            fs::remove_file(&temp).ok();
+        }
+        written.map(|()| temp)
+    }
+
+    /// Rename `temp` into place if `body` is newer than the floor or, with
+    /// `lost_in`, if `body` is still the snapshot and was written before the
+    /// folder was lost in that generation. Runs under the same lock `discard`
+    /// holds while it unlinks, so the two can never interleave.
+    fn commit(&self, body: Body, temp: PathBuf, lost_in: Option<u64>) -> io::Result<bool> {
+        let mut state = self.state();
+        let current = match lost_in {
+            None => body.version > state.floor,
+            Some(generation) => state.on_disk.as_ref().is_some_and(|(on_disk, written_in)| {
+                on_disk.version == body.version && *written_in < generation
+            }),
+        };
+        let committed = if current {
+            // Read before the rename: if the folder is lost after it, the
+            // snapshot then counts as written before that and is restored.
+            let generation = self.session.generation.load(Ordering::Acquire);
+            fs::rename(&temp, self.file()).map(|()| {
+                state.floor = body.version;
+                state.on_disk = Some((body, generation));
+                true
+            })
+        } else {
+            Ok(false)
+        };
+        drop(state);
+        if !matches!(committed, Ok(true)) {
+            fs::remove_file(&temp).ok();
+        }
+        committed
+    }
+
+    /// Write the snapshot again if it was written before the folder was lost
+    /// in `generation`.
+    fn rewrite(&self, generation: u64) -> io::Result<()> {
+        let body = match &self.state().on_disk {
+            Some((body, written_in)) if *written_in < generation => body.clone(),
+            _ => return Ok(()),
+        };
+        let temp = self.stage(&body)?;
+        self.commit(body, temp, Some(generation)).map(drop)
     }
 }
 
 /// A document's text at one version, writable from any thread.
 pub struct Draft {
     slot: RecoverySlot,
+    body: Body,
+}
+
+impl Draft {
+    /// Make this draft the snapshot on disk, atomically, and return whether it
+    /// wrote one. Writes nothing when a write or discard at or above its
+    /// version already happened. A draft with no file to save to and no text
+    /// has nothing to recover, so it removes the snapshot instead. If the
+    /// folder was deleted since this session's last write, every other
+    /// window's snapshot is written again too. Blocking I/O, including an
+    /// fsync per snapshot.
+    pub fn write(self) -> io::Result<bool> {
+        if self.body.version <= self.slot.state().floor {
+            return Ok(false);
+        }
+        if !self.body.bound && self.body.text.len_bytes() == 0 {
+            return self.slot.discard(self.body.version).map(|()| false);
+        }
+        let session = self.slot.session.clone();
+        let wrote = self.stage().and_then(|temp| self.commit(temp));
+        let restored = session.restore();
+        let wrote = wrote?;
+        restored.map(|()| wrote)
+    }
+
+    fn stage(&self) -> io::Result<PathBuf> {
+        self.slot.stage(&self.body)
+    }
+
+    fn commit(self, temp: PathBuf) -> io::Result<bool> {
+        self.slot.commit(self.body, temp, None)
+    }
+}
+
+/// A document's unsaved state at one version.
+#[derive(Clone, Debug)]
+struct Body {
     version: u64,
     /// The document's file, or for a recovered copy the file it came from.
     path: Option<PathBuf>,
@@ -368,63 +574,17 @@ pub struct Draft {
     text: Rope,
 }
 
-impl Draft {
-    /// Make this draft the snapshot on disk, atomically, and return whether it
-    /// wrote one. Writes nothing when a write or discard at or above its
-    /// version already happened. A draft with no file to save to and no text
-    /// has nothing to recover, so it removes the snapshot instead. Blocking
-    /// I/O, including an fsync.
-    pub fn write(self) -> io::Result<bool> {
-        if self.version <= *self.slot.floor() {
-            return Ok(false);
+impl Body {
+    fn of(document: &Document) -> Self {
+        Self {
+            version: document.version(),
+            path: document
+                .path()
+                .or(document.recovered_from())
+                .map(Path::to_path_buf),
+            bound: document.path().is_some(),
+            text: document.buffer().rope().clone(),
         }
-        if !self.bound && self.text.len_bytes() == 0 {
-            return self.slot.discard(self.version).map(|()| false);
-        }
-        let temp = self.stage()?;
-        self.commit(temp)
-    }
-
-    /// Write a complete, synced temp file next to the snapshot. Holds no lock,
-    /// so the main thread never waits on this fsync.
-    fn stage(&self) -> io::Result<PathBuf> {
-        let session = &self.slot.session;
-        session.claim()?;
-        let nonce = NONCE.fetch_add(1, Ordering::Relaxed);
-        let name = format!(".{}.{nonce:x}{TEMP_SUFFIX}", self.slot.id);
-        let temp = session.dir.join(name);
-        let mut written = self.encode_to(&temp);
-        if written
-            .as_ref()
-            .is_err_and(|err| err.kind() == io::ErrorKind::NotFound)
-        {
-            // The folder was deleted, and this session's lock with it.
-            session.reclaim()?;
-            written = self.encode_to(&temp);
-        }
-        if written.is_err() {
-            fs::remove_file(&temp).ok();
-        }
-        written.map(|()| temp)
-    }
-
-    /// Rename under the same lock `discard` holds while it unlinks, so the two
-    /// can never interleave.
-    fn commit(self, temp: PathBuf) -> io::Result<bool> {
-        let mut floor = self.slot.floor();
-        let committed = if self.version <= *floor {
-            Ok(false)
-        } else {
-            fs::rename(&temp, self.slot.file()).map(|()| {
-                *floor = self.version;
-                true
-            })
-        };
-        drop(floor);
-        if !matches!(committed, Ok(true)) {
-            fs::remove_file(&temp).ok();
-        }
-        committed
     }
 
     fn encode_to(&self, temp: &Path) -> io::Result<()> {
@@ -508,6 +668,9 @@ pub enum CopyReason {
     FileChanged,
     /// A newer recovered snapshot is bound to the same file.
     NewerSnapshot,
+    /// The snapshot was never bound to the file: the window already held a
+    /// "(recovered)" copy, or the file couldn't be checked when it was taken.
+    WasCopy,
 }
 
 /// The contents of one snapshot file.
@@ -1077,6 +1240,51 @@ mod tests {
     }
 
     #[test]
+    fn a_recovered_copy_says_it_was_a_copy_even_when_another_snapshot_binds() {
+        let dir = folder("copy-reason");
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("note.md");
+        fs::write(&file, "on disk").unwrap();
+        let recovery = dir.join("recovery");
+        let mut bound = Document::open(&file).unwrap();
+        bound.insert("bound ");
+        let copy = Document::recovered(None, Some(file.clone()), "copy");
+
+        // Two crashed Terns: the older had the file open, the newer held a
+        // recovered copy of it.
+        let now = SystemTime::now();
+        for (document, age) in [(&bound, 60), (&copy, 30)] {
+            let slot = RecoveryStore::new(&recovery).slot();
+            assert!(slot.capture(document).unwrap().write().unwrap());
+            File::options()
+                .write(true)
+                .open(slot.file())
+                .unwrap()
+                .set_modified(now - std::time::Duration::from_secs(age))
+                .unwrap();
+        }
+
+        let found: Vec<_> = RecoveryStore::new(&recovery)
+            .recover()
+            .unwrap()
+            .into_iter()
+            .map(|Recovered { document, copy, .. }| (document.title(), document.text(), copy))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("note.md".to_owned(), "bound on disk".to_owned(), None),
+                (
+                    "note.md (recovered)".to_owned(),
+                    "copy".to_owned(),
+                    Some(CopyReason::WasCopy)
+                ),
+            ]
+        );
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
     fn a_second_running_tern_leaves_the_first_ones_snapshots_and_temps_alone() {
         let dir = folder("live");
         let first = RecoveryStore::new(&dir);
@@ -1206,16 +1414,32 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_file_system_that_cannot_lock_lets_every_tern_go_ahead() {
-        let failed = |errno| lock_failed(io::Error::from_raw_os_error(errno)).ok();
-        for errno in [libc::ENOTSUP, libc::EOPNOTSUPP, libc::ENOLCK, libc::EBADF] {
-            assert_eq!(failed(errno), Some(true), "errno {errno}");
+        let failed = |errno, local| lock_failed(io::Error::from_raw_os_error(errno), || local).ok();
+        for errno in [libc::ENOTSUP, libc::EOPNOTSUPP, libc::EBADF] {
+            assert_eq!(failed(errno, true), Some(true), "errno {errno}");
         }
+        assert_eq!(failed(libc::ENOLCK, false), Some(true), "a network mount");
         assert_eq!(
-            failed(libc::EWOULDBLOCK),
+            failed(libc::ENOLCK, true),
+            None,
+            "a local disk out of lock records for now"
+        );
+        assert_eq!(
+            failed(libc::EWOULDBLOCK, true),
             Some(false),
             "another Tern holds it"
         );
-        assert_eq!(failed(libc::EIO), None);
+        assert_eq!(failed(libc::EIO, true), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_temp_folder_is_a_local_disk() {
+        let dir = folder("local");
+        fs::create_dir_all(&dir).unwrap();
+        let file = File::create(dir.join("probe")).unwrap();
+        assert!(on_local_disk(&file));
+        fs::remove_dir_all(dir).ok();
     }
 
     #[test]

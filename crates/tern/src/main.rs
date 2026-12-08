@@ -200,6 +200,19 @@ fn announce_recovered(reopened: &[Reopened], cx: &mut App) {
                        open as “(recovered)” copies."
         }
     }
+    match copies(CopyReason::WasCopy).as_slice() {
+        [] => {}
+        [name] => {
+            detail += &format!(
+                " The changes to “{name}” were already a recovered copy, so they open as \
+                 “{name} (recovered)” again."
+            )
+        }
+        _ => {
+            detail += " Changes that were already recovered copies open as “(recovered)” \
+                       copies again."
+        }
+    }
     if reopened.iter().any(|r| r.copy.is_some()) {
         detail += " Saving a copy asks for a new name.";
     }
@@ -945,6 +958,37 @@ mod tests {
         );
         assert_eq!(std::fs::read_to_string(&saved_as).unwrap(), "older, disk a");
         assert!(snapshots(&recovery).is_empty());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[gpui::test]
+    fn a_recovered_copy_restores_as_a_copy_again_and_the_alert_says_why(cx: &mut TestAppContext) {
+        let (dir, files) = scratch("restore-copy-again", &["a.md"]);
+        std::fs::write(&files[0], "disk a").unwrap();
+        let recovery = dir.join("recovery");
+        leave_snapshot(&recovery, Some(&files[0]), "typed, ");
+        std::fs::write(&files[0], "edited elsewhere").unwrap();
+        // A Tern restores that as a copy, edits the copy, and crashes.
+        let store = RecoveryStore::new(&recovery);
+        let Recovered {
+            mut document, slot, ..
+        } = store.recover().unwrap().remove(0);
+        document.insert("more ");
+        assert!(slot.capture(&document).unwrap().write().unwrap());
+        drop((store, slot));
+
+        cx.update(|cx| launch(Some(recovery.clone()), Vec::new(), cx));
+        cx.run_until_parked();
+        let (message, detail) = cx.pending_prompt().expect("a recovery alert");
+        assert_eq!(message, "Tern recovered unsaved changes to “a.md”.");
+        assert_eq!(
+            detail,
+            "Save to keep them. Files on disk stay as they were until you do. The changes \
+             to “a.md” were already a recovered copy, so they open as “a.md (recovered)” \
+             again. Saving a copy asks for a new name."
+        );
+        cx.simulate_prompt_answer("Ok");
+        assert_eq!(shown(cx), [(None, "more typed, disk a".to_owned(), true)]);
         std::fs::remove_dir_all(dir).ok();
     }
 
