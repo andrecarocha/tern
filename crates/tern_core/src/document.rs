@@ -85,14 +85,29 @@ impl Document {
             .path
             .clone()
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "document has no path"))?;
-        write_file(&path, &self.buffer)?;
+        write_file(&path, &self.buffer, Existing::Keep)?;
         self.saved_version = self.version;
         Ok(())
     }
 
+    /// Like `save`, except that a different file already at `path` is
+    /// replaced by a new file, as Save As does in other Mac apps: its hard
+    /// links keep the old text, and none of its metadata carries over.
     pub fn save_as(&mut self, path: impl Into<PathBuf>) -> io::Result<()> {
-        self.path = Some(path.into());
-        self.save()
+        let path = path.into();
+        let same_file = self
+            .path
+            .as_deref()
+            .is_some_and(|current| same_target(current, &path));
+        self.path = Some(path.clone());
+        let existing = if same_file {
+            Existing::Keep
+        } else {
+            Existing::Replace
+        };
+        write_file(&path, &self.buffer, existing)?;
+        self.saved_version = self.version;
+        Ok(())
     }
 
     // ---- accessors -------------------------------------------------------
@@ -574,14 +589,34 @@ fn list_marker(line: &str) -> Option<ListMarker> {
     None
 }
 
+/// What a save does with a file that already exists at its target.
+#[derive(Clone, Copy)]
+enum Existing {
+    /// Write the new text into it and keep its links and metadata.
+    Keep,
+    /// Replace it with a new file.
+    Replace,
+}
+
+fn same_target(a: &Path, b: &Path) -> bool {
+    matches!((resolve_symlinks(a), resolve_symlinks(b)), (Ok(a), Ok(b)) if a == b)
+}
+
 /// Writes the buffer to the file `path` names. A file with one link gets a
 /// complete temp file renamed over it, so a crash leaves either the old or the
 /// new text. A rename would detach a file with other hard links, so that file
 /// is overwritten in place after a complete copy of the new text is written
 /// beside it. If the overwrite fails, the copy stays and the error names it.
-fn write_file(path: &Path, buffer: &Buffer) -> io::Result<()> {
+fn write_file(path: &Path, buffer: &Buffer, existing: Existing) -> io::Result<()> {
     let target = resolve_symlinks(path)?;
-    let original = fs::metadata(&target).ok();
+    let original = match existing {
+        Existing::Replace => None,
+        Existing::Keep => match fs::metadata(&target) {
+            Ok(meta) => Some(meta),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+            Err(err) => return Err(err),
+        },
+    };
     let mut temp = TempFile::create_beside(&target, original.is_some())?;
     #[cfg(target_os = "macos")]
     let inherited_acl = macos::take_acl(&temp.file, &temp.path);
@@ -632,9 +667,11 @@ fn resolve_symlinks(path: &Path) -> io::Result<PathBuf> {
 fn overwrite_in_place(target: &Path, buffer: &Buffer, copy: TempFile) -> io::Result<()> {
     let mut file = fs::OpenOptions::new().write(true).open(target)?;
     let result = (|| {
+        #[cfg(test)]
+        tests::in_place_fail_point(tests::InPlaceStage::BeforeWrite)?;
         write_text(&mut file, buffer)?;
         #[cfg(test)]
-        tests::in_place_write_fail_point()?;
+        tests::in_place_fail_point(tests::InPlaceStage::AfterWrite)?;
         file.set_len(buffer.len() as u64)?;
         #[cfg(target_os = "macos")]
         macos::mark_utf8(&file, target);
@@ -726,10 +763,20 @@ impl TempFile {
 
 impl Drop for TempFile {
     fn drop(&mut self) {
-        if self.remove_on_drop
-            && let Err(err) = fs::remove_file(&self.path)
+        if !self.remove_on_drop {
+            return;
+        }
+        let Err(err) = fs::remove_file(&self.path) else {
+            return;
+        };
+        eprintln!("tern: could not remove {}: {err}", self.path.display());
+        // A folder that denies deleting files keeps the temp file, so at
+        // least the text must not pile up there. Any other error may mean the
+        // path no longer names this file.
+        if err.kind() == io::ErrorKind::PermissionDenied
+            && let Err(err) = self.file.set_len(0)
         {
-            eprintln!("tern: could not remove {}: {err}", self.path.display());
+            eprintln!("tern: could not empty {}: {err}", self.path.display());
         }
     }
 }
@@ -1176,13 +1223,22 @@ mod tests {
         names
     }
 
-    thread_local! {
-        static FAIL_IN_PLACE_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(super) enum InPlaceStage {
+        BeforeWrite,
+        AfterWrite,
     }
 
-    /// Makes the next in-place write on this thread fail as if the disk filled up.
-    pub(super) fn in_place_write_fail_point() -> io::Result<()> {
-        if FAIL_IN_PLACE_WRITE.take() {
+    thread_local! {
+        static FAIL_IN_PLACE_AT: std::cell::Cell<Option<InPlaceStage>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    /// Makes the next in-place overwrite on this thread fail at `stage` as if
+    /// the disk filled up.
+    pub(super) fn in_place_fail_point(stage: InPlaceStage) -> io::Result<()> {
+        if FAIL_IN_PLACE_AT.get() == Some(stage) {
+            FAIL_IN_PLACE_AT.set(None);
             Err(io::ErrorKind::StorageFull.into())
         } else {
             Ok(())
@@ -1409,7 +1465,7 @@ mod tests {
         fs::hard_link(&a, dir.join("b.md")).unwrap();
         let mut d = open_append(&a, " edited");
 
-        FAIL_IN_PLACE_WRITE.set(true);
+        FAIL_IN_PLACE_AT.set(Some(InPlaceStage::AfterWrite));
         let err = d.save().unwrap_err();
 
         assert_eq!(err.kind(), io::ErrorKind::StorageFull);
@@ -1447,6 +1503,89 @@ mod tests {
         );
         assert_eq!(fs::read_to_string(&copy).unwrap(), "shared edited");
         assert_eq!(dir_entries(&dir), [copies[0].as_str(), "a.md", "b.md"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn in_place_save_that_fails_before_writing_keeps_the_old_text() {
+        let dir = scratch_dir("hardlink-fail-early");
+        let a = dir.join("a.md");
+        fs::write(&a, "shared").unwrap();
+        fs::hard_link(&a, dir.join("b.md")).unwrap();
+        let mut d = open_append(&a, " edited");
+
+        FAIL_IN_PLACE_AT.set(Some(InPlaceStage::BeforeWrite));
+        let err = d.save().unwrap_err();
+
+        assert_eq!(err.kind(), io::ErrorKind::StorageFull);
+        assert_eq!(fs::read_to_string(&a).unwrap(), "shared");
+        assert_eq!(fs::read_to_string(dir.join("b.md")).unwrap(), "shared");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_as_onto_a_hard_linked_file_replaces_it_with_a_new_file() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let dir = scratch_dir("save-as-hardlink");
+        let reference = dir.join("reference.md");
+        fs::write(&reference, "x").unwrap();
+        let new_file_mode = fs::metadata(&reference).unwrap().mode() & 0o7777;
+        let a = dir.join("a.md");
+        let b = dir.join("b.md");
+        fs::write(&a, "old").unwrap();
+        fs::set_permissions(&a, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::hard_link(&a, &b).unwrap();
+        let mut d = Document::from_text("draft");
+        d.save_as(dir.join("draft.md")).unwrap();
+
+        d.save_as(&a).unwrap();
+
+        assert_eq!(fs::read_to_string(&a).unwrap(), "draft");
+        assert_eq!(fs::read_to_string(&b).unwrap(), "old");
+        let meta = fs::metadata(&a).unwrap();
+        assert_eq!(meta.nlink(), 1);
+        assert_eq!(meta.mode() & 0o7777, new_file_mode);
+        assert_eq!(d.path(), Some(a.as_path()));
+        assert!(!d.is_dirty());
+
+        let c = dir.join("c.md");
+        fs::hard_link(&a, &c).unwrap();
+        d.set_selection(Selection::cursor(d.buffer().len()));
+        d.insert(" again");
+        d.save_as(&a).unwrap();
+
+        assert_eq!(fs::read_to_string(&c).unwrap(), "draft again");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn in_place_save_in_a_folder_that_denies_deleting_files_leaves_no_copy_of_the_text() {
+        let dir = scratch_dir("deny-delete-child");
+        let a = dir.join("a.md");
+        fs::write(&a, "shared").unwrap();
+        fs::hard_link(&a, dir.join("b.md")).unwrap();
+        chmod(&["+a", "everyone deny delete_child"], &dir);
+
+        let saved = open_append(&a, " edited").save();
+        let leftovers: Vec<(String, String)> = dir_entries(&dir)
+            .into_iter()
+            .filter(|name| name != "a.md" && name != "b.md")
+            .map(|name| {
+                let text = fs::read_to_string(dir.join(&name)).unwrap();
+                (name, text)
+            })
+            .collect();
+        chmod(&["-N"], &dir);
+
+        saved.unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.join("b.md")).unwrap(),
+            "shared edited"
+        );
+        assert!(
+            leftovers.iter().all(|(_, text)| text.is_empty()),
+            "a temp file kept the text: {leftovers:?}"
+        );
     }
 
     #[cfg(target_os = "macos")]
@@ -1856,7 +1995,7 @@ mod tests {
     fn save_keeps_the_file_mode() {
         use std::os::unix::fs::PermissionsExt as _;
         let dir = scratch_dir("mode");
-        for mode in [0o600, 0o755] {
+        for mode in [0o600, 0o755, 0o1644] {
             let path = dir.join(format!("{mode:o}.md"));
             fs::write(&path, "text").unwrap();
             fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
