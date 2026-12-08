@@ -824,6 +824,59 @@ mod tests {
     }
 
     #[gpui::test]
+    fn about_works_again_after_the_window_showing_it_closed(cx: &mut TestAppContext) {
+        let (dir, files) = scratch("about-closed", &["a.md"]);
+        cx.update(register_app_actions);
+        let a = open(&files[0], cx);
+        cx.dispatch_action(a.into(), About);
+        cx.run_until_parked();
+        a.update(cx, |_, window, _| window.remove_window()).unwrap();
+        cx.run_until_parked();
+        assert_eq!(cx.update(|cx| workspaces(cx).count()), 0);
+
+        cx.update(|cx| cx.dispatch_action(&About));
+        cx.run_until_parked();
+        assert_eq!(
+            cx.update(|cx| workspaces(cx).count()),
+            1,
+            "About opens a window to show itself"
+        );
+        assert!(cx.has_pending_prompt());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[gpui::test]
+    fn about_brings_forward_the_window_already_showing_it(cx: &mut TestAppContext) {
+        let (dir, files) = scratch("about-behind", &["a.md", "b.md"]);
+        cx.update(register_app_actions);
+        let a = open(&files[0], cx);
+        let b = open(&files[1], cx);
+        let is_active = |handle: WindowHandle<Workspace>, cx: &mut TestAppContext| {
+            handle
+                .update(cx, |_, window, _| window.is_window_active())
+                .unwrap()
+        };
+        a.update(cx, |_, window, _| window.activate_window())
+            .unwrap();
+        cx.run_until_parked();
+        cx.dispatch_action(a.into(), About);
+        cx.run_until_parked();
+        b.update(cx, |_, window, _| window.activate_window())
+            .unwrap();
+        cx.run_until_parked();
+        assert!(is_active(b, cx));
+
+        cx.dispatch_action(b.into(), About);
+        cx.run_until_parked();
+        assert!(
+            is_active(a, cx),
+            "the window with the About sheet comes forward"
+        );
+        assert_about_prompt(cx);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[gpui::test]
     fn about_with_no_window_opens_one_to_show_it(cx: &mut TestAppContext) {
         cx.update(register_app_actions);
         cx.update(|cx| cx.dispatch_action(&About));
