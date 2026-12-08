@@ -869,7 +869,8 @@ mod tests {
             1,
             "About opens a window to show itself"
         );
-        assert!(cx.has_pending_prompt());
+        cx.simulate_prompt_answer("OK");
+        assert_about_prompt(cx);
         std::fs::remove_dir_all(dir).ok();
     }
 

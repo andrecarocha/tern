@@ -73,6 +73,7 @@ The icon is generated from `assets/icon/make-icon.swift`; run
 | Hide Tern / Hide others | ⌘H / ⌥⌘H |
 | Minimize window | ⌘M |
 | Enter or exit full screen | ⌃⌘F |
+| Tern Help | ⌘? |
 
 ## Project layout
 
