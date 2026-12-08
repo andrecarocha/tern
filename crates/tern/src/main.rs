@@ -832,7 +832,7 @@ mod tests {
         let (message, detail) = cx.pending_prompt().expect("a recovery alert");
         assert_eq!(message, "Tern recovered unsaved changes to “a.md”.");
         assert!(
-            detail.contains("“a.md” changed on disk after these changes were made"),
+            detail.contains("“a.md” changed or is missing on disk since these changes were made"),
             "names the changed file: {detail}"
         );
         cx.simulate_prompt_answer("Ok");
@@ -861,6 +861,76 @@ mod tests {
             "edited elsewhere"
         );
         assert_eq!(std::fs::read_to_string(&saved_as).unwrap(), "typed, disk a");
+        assert!(snapshots(&recovery).is_empty());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[gpui::test]
+    async fn a_file_unsaved_in_two_crashed_terns_binds_only_the_newer_window(
+        cx: &mut TestAppContext,
+    ) {
+        let (dir, files) = scratch("restore-twice", &["a.md"]);
+        std::fs::write(&files[0], "disk a").unwrap();
+        let recovery = dir.join("recovery");
+        leave_snapshot(&recovery, Some(&files[0]), "older, ");
+        leave_snapshot(&recovery, Some(&files[0]), "newer, ");
+
+        cx.update(|cx| {
+            let recovered = enable_recovery(recovery.clone(), cx);
+            let titles = reopen(recovered, cx);
+            announce_recovered(&titles, cx);
+        });
+        cx.run_until_parked();
+        let (message, detail) = cx.pending_prompt().expect("a recovery alert");
+        assert_eq!(message, "Tern recovered unsaved changes to 2 documents.");
+        assert!(
+            detail.contains(
+                "Another window has newer changes to “a.md”, so the older ones open as \
+                 “a.md (recovered)”."
+            ),
+            "explains the copy: {detail}"
+        );
+        assert!(!detail.contains("changed or is missing"), "{detail}");
+        cx.simulate_prompt_answer("Ok");
+        assert_eq!(
+            shown(cx),
+            [
+                (None, "older, disk a".to_owned(), true),
+                (Some(files[0].clone()), "newer, disk a".to_owned(), true),
+            ]
+        );
+
+        let save = |handle: WindowHandle<Workspace>, cx: &mut TestAppContext| {
+            let outcome = handle
+                .update(cx, |workspace, window, cx| {
+                    workspace.confirm_close(window, cx)
+                })
+                .unwrap();
+            cx.run_until_parked();
+            cx.simulate_prompt_answer("Save");
+            cx.run_until_parked();
+            outcome
+        };
+        let bound = cx.update(|cx| window_for_path(&files[0], cx)).unwrap();
+        assert_eq!(save(bound, cx).await, CloseOutcome::NothingToLose);
+        assert_eq!(std::fs::read_to_string(&files[0]).unwrap(), "newer, disk a");
+
+        let copy = cx.update(|cx| {
+            workspaces(cx).find(|handle| {
+                let workspace = handle.read(cx).unwrap();
+                workspace.editor().read(cx).document().path().is_none()
+            })
+        });
+        let outcome = save(copy.expect("an unbound copy"), cx);
+        let saved_as = dir.join("a copy.md");
+        cx.simulate_new_path_selection(|_| Some(saved_as.clone()));
+        assert_eq!(outcome.await, CloseOutcome::NothingToLose);
+        assert_eq!(
+            std::fs::read_to_string(&files[0]).unwrap(),
+            "newer, disk a",
+            "saving the older window never writes over the newer one's save"
+        );
+        assert_eq!(std::fs::read_to_string(&saved_as).unwrap(), "older, disk a");
         assert!(snapshots(&recovery).is_empty());
         std::fs::remove_dir_all(dir).ok();
     }

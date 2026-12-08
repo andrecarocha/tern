@@ -1012,6 +1012,142 @@ mod tests {
     }
 
     #[test]
+    fn a_tern_still_taking_its_lock_keeps_its_files() {
+        let dir = folder("locking");
+        fs::create_dir_all(&dir).unwrap();
+        let other = RecoveryStore::new(&dir);
+        let staged = format!(".{}{LOCK_SUFFIX}.new", other.session.id);
+        fs::write(dir.join(&staged), "").unwrap();
+
+        // The listing shows the other Tern's staged lock, then that Tern
+        // finishes locking and writes a snapshot, then the listing goes on.
+        let listing = std::iter::once(staged).chain(
+            std::iter::once_with(|| {
+                let draft = other.slot().capture(&edited("draft")).unwrap();
+                assert!(draft.write().unwrap());
+                fs::read_dir(&dir)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                    .collect::<Vec<_>>()
+            })
+            .flatten(),
+        );
+        let scanner = RecoveryStore::new(&dir);
+        assert!(
+            scanner.recover_from(listing).unwrap().is_empty(),
+            "the other Tern is running"
+        );
+        assert_eq!(snapshot_texts(&dir), ["draft"]);
+        assert!(
+            lock_file(&dir, &other.session.id).exists(),
+            "its lock is left alone"
+        );
+
+        drop((other, scanner));
+        assert_eq!(texts(&dir), ["draft"], "recovered once it is gone");
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_the_newest_snapshot_of_a_file_binds_to_it() {
+        let dir = folder("same-file");
+        let docs = dir.join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        let file = docs.join("doc.md");
+        fs::write(&file, "on disk").unwrap();
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&docs, &link).unwrap();
+        let recovery = dir.join("recovery");
+
+        // Three Terns crashed with unsaved changes to doc.md. The newest
+        // opened it through a symlink.
+        let now = SystemTime::now();
+        for (path, edit, age) in [
+            (file.clone(), "oldest ", 90),
+            (link.join("doc.md"), "newest ", 30),
+            (file.clone(), "older ", 60),
+        ] {
+            let mut document = Document::open(&path).unwrap();
+            document.insert(edit);
+            let slot = RecoveryStore::new(&recovery).slot();
+            assert!(slot.capture(&document).unwrap().write().unwrap());
+            File::options()
+                .write(true)
+                .open(slot.file())
+                .unwrap()
+                .set_modified(now - std::time::Duration::from_secs(age))
+                .unwrap();
+        }
+
+        let found: Vec<_> = RecoveryStore::new(&recovery)
+            .recover()
+            .unwrap()
+            .into_iter()
+            .map(|Recovered { document, .. }| {
+                let path = document.path().map(Path::to_path_buf);
+                (document.title(), path, document.text())
+            })
+            .collect();
+        let copy = |text: &str| ("doc.md (recovered)".to_owned(), None, text.to_owned());
+        assert_eq!(
+            found,
+            [
+                copy("oldest on disk"),
+                copy("older on disk"),
+                (
+                    "doc.md".to_owned(),
+                    Some(link.join("doc.md")),
+                    "newest on disk".to_owned()
+                ),
+            ]
+        );
+        assert_eq!(fs::read_to_string(&file).unwrap(), "on disk");
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_system_that_cannot_lock_lets_every_tern_go_ahead() {
+        let failed = |errno| lock_failed(io::Error::from_raw_os_error(errno)).ok();
+        for errno in [libc::ENOTSUP, libc::EOPNOTSUPP, libc::ENOLCK, libc::EBADF] {
+            assert_eq!(failed(errno), Some(true), "errno {errno}");
+        }
+        assert_eq!(
+            failed(libc::EWOULDBLOCK),
+            Some(false),
+            "another Tern holds it"
+        );
+        assert_eq!(failed(libc::EIO), None);
+    }
+
+    #[test]
+    fn a_folder_deleted_while_running_is_made_again_by_the_next_write() {
+        let dir = folder("deleted");
+        let store = RecoveryStore::new(&dir);
+        let slot = store.slot();
+        let mut document = edited("draft");
+        assert!(slot.capture(&document).unwrap().write().unwrap());
+
+        fs::remove_dir_all(&dir).unwrap();
+        document.insert(" more");
+        assert!(slot.capture(&document).unwrap().write().unwrap());
+        let other_window = store.slot().capture(&edited("other window")).unwrap();
+        assert!(other_window.write().unwrap());
+        assert_eq!(snapshot_texts(&dir), ["draft more", "other window"]);
+        assert!(
+            RecoveryStore::new(&dir).recover().unwrap().is_empty(),
+            "its Tern is still running"
+        );
+
+        drop((store, slot));
+        let mut recovered = texts(&dir);
+        recovered.sort();
+        assert_eq!(recovered, ["draft more", "other window"]);
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
     fn an_untitled_document_emptied_leaves_nothing_to_recover() {
         let dir = folder("emptied");
         let slot = RecoveryStore::new(&dir).slot();
