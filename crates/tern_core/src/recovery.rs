@@ -218,7 +218,7 @@ impl RecoveryStore {
                 let copy = match &snapshot.path {
                     Some(path) if !binds => Some(if snapshot.stamp.is_none() {
                         CopyReason::WasCopy
-                    } else if bound.contains(&canonical(path)) {
+                    } else if bound.contains(&FileKey::of(path)) {
                         CopyReason::NewerSnapshot
                     } else {
                         CopyReason::FileChanged
@@ -529,10 +529,33 @@ fn session_id(nanos: u128, pid: u32, count: u64) -> String {
     format!("{nanos:x}-{pid:x}-{count:x}")
 }
 
-/// `path` with symlinks resolved, so two spellings of one file compare equal.
-/// A missing file resolves through its folder, since a recovered window can
-/// be bound to a file that was deleted.
-pub fn canonical(path: &Path) -> PathBuf {
+/// What every spelling of one file has in common, for telling whether two
+/// paths name the same file. It is not a path to open or show.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct FileKey(PathBuf);
+
+impl FileKey {
+    /// The path with symlinks resolved. A missing file resolves through its
+    /// folder, since a recovered window can be bound to a file that was
+    /// deleted. On a volume that ignores case, the name is folded for case
+    /// and Unicode normalization, so `a.md` and `A.md` match even when the
+    /// file is gone and the system can't say how it was spelled.
+    pub fn of(path: &Path) -> Self {
+        let path = canonical(path);
+        let folded = match (
+            path.parent(),
+            path.file_name().and_then(|name| name.to_str()),
+        ) {
+            (Some(folder), Some(name)) => fold_name(folder, name).map(|name| folder.join(name)),
+            _ => None,
+        };
+        Self(folded.unwrap_or(path))
+    }
+}
+
+/// `path` with symlinks resolved, or for a missing file, its folder resolved
+/// and its name as given.
+fn canonical(path: &Path) -> PathBuf {
     if let Ok(resolved) = path.canonicalize() {
         return resolved;
     }
@@ -541,6 +564,48 @@ pub fn canonical(path: &Path) -> PathBuf {
         (Some(Ok(folder)), Some(name)) => folder.join(name),
         _ => path,
     }
+}
+
+/// `name` in `folder` folded the way the volume compares names, or `None`
+/// when the volume tells names apart by case or can't be asked.
+#[cfg(target_os = "macos")]
+fn fold_name(folder: &Path, name: &str) -> Option<String> {
+    use core_foundation::base::TCFType as _;
+    use core_foundation::string::CFString;
+    use core_foundation_sys::base::kCFAllocatorDefault;
+    use core_foundation_sys::string::{
+        CFStringCreateMutableCopy, CFStringFold, CFStringNormalize, kCFCompareCaseInsensitive,
+        kCFStringNormalizationFormD,
+    };
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let folder = std::ffi::CString::new(folder.as_os_str().as_bytes()).ok()?;
+    // SAFETY: `folder` is NUL-terminated and outlives the call.
+    if unsafe { libc::pathconf(folder.as_ptr(), libc::_PC_CASE_SENSITIVE) } != 0 {
+        return None;
+    }
+    let name = CFString::new(name);
+    // SAFETY: `name` is a valid CFString for the copy. The copy is a new
+    // mutable string that only this block touches, and `wrap_under_create_rule`
+    // takes over its one reference.
+    unsafe {
+        let folded = CFStringCreateMutableCopy(kCFAllocatorDefault, 0, name.as_concrete_TypeRef());
+        if folded.is_null() {
+            return None;
+        }
+        // Folding can leave a decomposed string out of order, so normalize
+        // again after it.
+        CFStringNormalize(folded, kCFStringNormalizationFormD);
+        CFStringFold(folded, kCFCompareCaseInsensitive, std::ptr::null());
+        CFStringNormalize(folded, kCFStringNormalizationFormD);
+        Some(CFString::wrap_under_create_rule(folded).to_string())
+    }
+}
+
+/// Elsewhere names compare as spelled, as Linux file systems do.
+#[cfg(not(target_os = "macos"))]
+fn fold_name(_: &Path, _: &str) -> Option<String> {
+    None
 }
 
 /// Create `dir` and any missing parent, readable only by the user.
@@ -856,12 +921,12 @@ struct Snapshot {
 }
 
 impl Snapshot {
-    /// The file, canonical, if this snapshot was bound to it and it still
-    /// looks as it did when the snapshot was taken.
-    fn unchanged_file(&self) -> Option<PathBuf> {
+    /// The file's key, if this snapshot was bound to it and it still looks
+    /// as it did when the snapshot was taken.
+    fn unchanged_file(&self) -> Option<FileKey> {
         let path = self.path.as_deref()?;
         let stamp = self.stamp?;
-        (Stamp::of(path).ok() == Some(stamp)).then(|| canonical(path))
+        (Stamp::of(path).ok() == Some(stamp)).then(|| FileKey::of(path))
     }
 
     fn into_document(self, bind: bool) -> Document {
@@ -1642,6 +1707,68 @@ mod tests {
         fs::remove_dir_all(dir).ok();
     }
 
+    /// Whether `a` and `b` in `dir` name one file on its volume.
+    fn one_file(dir: &Path, a: &str, b: &str) -> bool {
+        fs::write(dir.join(a), "").unwrap();
+        let one = dir.join(b).exists();
+        fs::remove_file(dir.join(a)).unwrap();
+        one
+    }
+
+    #[test]
+    fn only_one_snapshot_of_a_missing_file_binds_to_it_whatever_case_or_normalization_named_it() {
+        for (test, older, newer) in [
+            ("case", "DOC.md", "doc.md"),
+            ("normalization", "cafe\u{301}.md", "caf\u{e9}.md"),
+        ] {
+            let dir = folder(&format!("missing-file-{test}"));
+            fs::create_dir_all(&dir).unwrap();
+            let recovery = dir.join("recovery");
+            let one = one_file(&dir, older, newer);
+
+            // Two Terns had the file open under two spellings when it was
+            // deleted. Both crashed with unsaved changes.
+            let now = SystemTime::now();
+            for (name, edit, age) in [(older, "older", 60), (newer, "newer", 30)] {
+                let path = dir.join(name);
+                fs::write(&path, "").unwrap();
+                let mut document = Document::open(&path).unwrap();
+                document.insert(edit);
+                fs::remove_file(&path).unwrap();
+                let slot = RecoveryStore::new(&recovery).slot();
+                assert!(slot.capture(&document).unwrap().write().unwrap());
+                File::options()
+                    .write(true)
+                    .open(slot.file())
+                    .unwrap()
+                    .set_modified(now - std::time::Duration::from_secs(age))
+                    .unwrap();
+            }
+
+            let scan = RecoveryStore::new(&recovery).recover().unwrap();
+            let (older, newer) = (dir.join(older), dir.join(newer));
+            let older = if one {
+                (None, "older".to_owned(), Some(CopyReason::NewerSnapshot))
+            } else {
+                (Some(older.as_path()), "older".to_owned(), None)
+            };
+            assert_eq!(
+                shown(&scan),
+                [older, (Some(newer.as_path()), "newer".to_owned(), None)],
+                "{test}, one file: {one}"
+            );
+            fs::remove_dir_all(dir).ok();
+        }
+    }
+
+    #[test]
+    fn a_missing_file_named_relative_to_the_working_folder_matches_its_full_path() {
+        let name = format!("tern-missing-{}.md", std::process::id());
+        let full = std::env::current_dir().unwrap().join(&name);
+        assert!(!full.exists());
+        assert_eq!(FileKey::of(Path::new(&name)), FileKey::of(&full));
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_file_system_that_cannot_lock_lets_every_tern_go_ahead() {
@@ -2362,6 +2489,20 @@ mod tests {
     #[test]
     fn launches_that_reuse_a_process_id_never_share_a_session() {
         assert_ne!(session_id(1_000, 42, 0), session_id(2_000, 42, 0));
+    }
+
+    #[test]
+    fn a_session_is_named_after_the_time_it_started() {
+        let id = RecoveryStore::new(folder("start-time")).session.id.clone();
+        let started = u128::from_str_radix(id.split('-').next().unwrap(), 16).unwrap();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        assert!(
+            now.abs_diff(started) < 60_000_000_000,
+            "{id} names its start time"
+        );
     }
 
     #[test]

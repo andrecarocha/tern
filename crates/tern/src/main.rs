@@ -16,7 +16,7 @@ use gpui::{
     PathPromptOptions, PromptLevel, SystemMenuType, TitlebarOptions, WindowBounds, WindowHandle,
     WindowId, WindowOptions, actions, point, prelude::*, px, size,
 };
-use tern_core::recovery::canonical;
+use tern_core::recovery::FileKey;
 use tern_core::{CopyReason, Document, Recovered, RecoveryScan, RecoverySlot, RecoveryStore};
 
 use crate::editor::*;
@@ -262,13 +262,13 @@ fn workspaces(cx: &App) -> impl Iterator<Item = WindowHandle<Workspace>> {
 }
 
 fn window_for_path(path: &Path, cx: &App) -> Option<WindowHandle<Workspace>> {
-    let target = canonical(path);
+    let target = FileKey::of(path);
     workspaces(cx).find(|handle| {
         handle
             .read(cx)
             .ok()
             .and_then(|workspace| workspace.editor().read(cx).document().path())
-            .is_some_and(|open| canonical(open) == target)
+            .is_some_and(|open| FileKey::of(open) == target)
     })
 }
 
@@ -1029,6 +1029,38 @@ mod tests {
             [(Some(files[0].clone()), "typed".to_owned(), true)]
         );
         assert!(!files[0].exists(), "opening it created the file");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[gpui::test]
+    fn opening_a_missing_recovered_file_under_another_case_and_normalization_shows_that_window(
+        cx: &mut TestAppContext,
+    ) {
+        let (dir, files) = scratch("restore-missing-folded", &["caf\u{e9}.md"]);
+        let other_spelling = dir.join("CAFE\u{301}.MD");
+        let one_file = other_spelling.exists();
+        let recovery = dir.join("recovery");
+        let mut document = Document::open(&files[0]).unwrap();
+        document.insert("typed");
+        // The file was deleted while Tern ran, then Tern crashed.
+        std::fs::remove_file(&files[0]).unwrap();
+        let draft = RecoveryStore::new(&recovery)
+            .slot()
+            .capture(&document)
+            .unwrap();
+        assert!(draft.write().unwrap());
+
+        cx.update(|cx| launch(Some(recovery.clone()), vec![other_spelling.clone()], cx));
+        cx.run_until_parked();
+        cx.simulate_prompt_answer("Ok");
+        let recovered = (Some(files[0].clone()), "typed".to_owned(), true);
+        if one_file {
+            assert_eq!(shown(cx), [recovered]);
+            assert!(!files[0].exists(), "opening it created the file");
+        } else {
+            assert!(shown(cx).contains(&recovered));
+            assert_eq!(shown(cx).len(), 2, "they are two files on this volume");
+        }
         std::fs::remove_dir_all(dir).ok();
     }
 
