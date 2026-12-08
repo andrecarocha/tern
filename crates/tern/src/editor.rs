@@ -326,8 +326,12 @@ impl LaidLine {
 
     /// `WrappedLine::position_for_index` for each of the ascending display
     /// offsets in `indices`, in one walk over the glyphs instead of one walk
-    /// per offset.
-    fn positions(&self, indices: &[usize]) -> Vec<Option<Point<Pixels>>> {
+    /// per offset. An offset flagged as leading, the start of a range, that
+    /// falls on a wrap boundary is placed at the start of the lower row, not
+    /// at the end of the row above as gpui places it. The walk only matches
+    /// gpui while wrap boundaries rise with the offset, which wrapped
+    /// right-to-left text breaks.
+    fn positions(&self, indices: &[(usize, bool)]) -> Vec<Option<Point<Pixels>>> {
         let layout = &self.wrapped.unwrapped_layout;
         let mut glyphs = layout.runs.iter().flat_map(|run| &run.glyphs).peekable();
         let mut x_for = |ix: usize| {
@@ -338,11 +342,13 @@ impl LaidLine {
         let (mut row, mut row_x) = (0, px(0.));
         indices
             .iter()
-            .map(|&ix| {
+            .map(|&(ix, leading)| {
                 if ix > layout.len {
                     return None;
                 }
-                while let Some(start) = row_starts.next_if(|&start| ix > start) {
+                while let Some(start) =
+                    row_starts.next_if(|&start| ix > start || (leading && ix == start))
+                {
                     row += 1;
                     row_x = x_for(start);
                 }
@@ -1458,8 +1464,11 @@ impl Editor {
             if sel.end < line.start || sel.start > line_end {
                 continue;
             }
-            let ends = [sel.start.max(line.start), sel.end.min(line_end)]
-                .map(|offset| line.display_ix(offset - line.start));
+            let ends = [
+                (sel.start.max(line.start), true),
+                (sel.end.min(line_end), false),
+            ]
+            .map(|(offset, leading)| (line.display_ix(offset - line.start), leading));
             let [Some(p0), Some(p1)] = line.positions(&ends)[..] else {
                 continue;
             };
@@ -1493,9 +1502,9 @@ impl Editor {
             let first = in_line.partition_point(|m| display(m.end) <= *shown.start());
             let last = in_line.partition_point(|m| display(m.start) <= *shown.end());
             let in_view = &in_line[first..last.max(first)];
-            let ends: Vec<usize> = in_view
+            let ends: Vec<(usize, bool)> = in_view
                 .iter()
-                .flat_map(|m| [display(m.start), display(m.end)])
+                .flat_map(|m| [(display(m.start), true), (display(m.end), false)])
                 .collect();
             let points = line.positions(&ends);
             for (found, ends) in in_view.iter().zip(points.as_chunks::<2>().0) {
@@ -1986,12 +1995,85 @@ mod tests {
             .read_with(cx, |editor, _| {
                 let line = &editor.layout.as_ref().unwrap().lines[0];
                 assert!(line.wrapped.wrap_boundaries().len() > 10, "the line wraps");
-                let offsets: Vec<usize> = (0..=line.wrapped.len() + 1).collect();
+                let offsets = 0..=line.wrapped.len() + 1;
                 let expected: Vec<_> = offsets
-                    .iter()
-                    .map(|&ix| line.wrapped.position_for_index(ix, line.line_height))
+                    .clone()
+                    .map(|ix| line.wrapped.position_for_index(ix, line.line_height))
                     .collect();
-                assert_eq!(line.positions(&offsets), expected);
+                let trailing: Vec<_> = offsets.clone().map(|ix| (ix, false)).collect();
+                assert_eq!(line.positions(&trailing), expected);
+
+                let row_starts: Vec<usize> = line.row_starts().collect();
+                let leading_expected: Vec<_> = offsets
+                    .clone()
+                    .zip(expected)
+                    .map(|(ix, at)| match row_starts.iter().position(|&s| s == ix) {
+                        Some(row) => Some(point(px(0.), line.line_height * (row + 1) as f32)),
+                        None => at,
+                    })
+                    .collect();
+                let leading: Vec<_> = offsets.map(|ix| (ix, true)).collect();
+                assert_eq!(line.positions(&leading), leading_expected);
+            })
+            .unwrap();
+    }
+
+    /// A wrapped line of distinct words, and the first word that starts a
+    /// row after the first, as a document range.
+    fn word_starting_a_row(cx: &mut TestAppContext) -> (WindowHandle<Editor>, Range<usize>) {
+        let text: String = (0..400).map(|i| format!("w{i:04} ")).collect();
+        let editor = editor_on(&text, cx);
+        let word = editor
+            .read_with(cx, |editor, _| {
+                let line = &editor.layout.as_ref().unwrap().lines[0];
+                let start = line.row_starts().next().expect("the line wraps");
+                line.start + start..line.start + start + 5
+            })
+            .unwrap();
+        (editor, word)
+    }
+
+    /// The wrapped row of the line that the only quad sits on.
+    fn only_row(quads: &[PaintQuad], editor: &Editor) -> usize {
+        let line = &editor.layout.as_ref().unwrap().lines[0];
+        assert_eq!(quads.len(), 1, "one quad, not also a bar on the row above");
+        ((quads[0].bounds.center().y - line.origin.y) / line.line_height) as usize
+    }
+
+    #[gpui::test]
+    fn a_match_that_starts_a_row_is_drawn_only_on_that_row(cx: &mut TestAppContext) {
+        let (editor, word) = word_starting_a_row(cx);
+        let query = editor
+            .read_with(cx, |editor, _| {
+                editor.document.text()[word.clone()].to_string()
+            })
+            .unwrap();
+        find(&query, editor, cx);
+        editor
+            .read_with(cx, |editor, _| {
+                let quads = editor.match_quads(editor.layout.as_ref().unwrap());
+                assert_eq!(only_row(&quads, editor), 1);
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn a_selection_that_starts_a_row_is_drawn_only_on_that_row(cx: &mut TestAppContext) {
+        let (editor, word) = word_starting_a_row(cx);
+        editor
+            .update(cx, |editor, _, cx| {
+                editor.document.set_selection(Selection {
+                    anchor: word.start,
+                    head: word.end,
+                });
+                cx.notify();
+            })
+            .unwrap();
+        cx.run_until_parked();
+        editor
+            .read_with(cx, |editor, _| {
+                let quads = editor.selection_quads(editor.layout.as_ref().unwrap());
+                assert_eq!(only_row(&quads, editor), 1);
             })
             .unwrap();
     }
