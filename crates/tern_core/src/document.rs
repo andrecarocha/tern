@@ -1647,6 +1647,33 @@ mod tests {
         assert_eq!(d.path(), Some(draft.as_path()));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn save_as_after_the_open_file_is_gone_replaces_the_target() {
+        use std::os::unix::fs::{MetadataExt as _, symlink};
+        for gone in ["deleted", "self-symlink"] {
+            let dir = scratch_dir(&format!("save-as-gone-{gone}"));
+            let a = dir.join("a.md");
+            let b = dir.join("b.md");
+            let c = dir.join("c.md");
+            fs::write(&a, "mine").unwrap();
+            fs::write(&b, "old").unwrap();
+            fs::hard_link(&b, &c).unwrap();
+            let mut d = open_append(&a, " edited");
+            fs::remove_file(&a).unwrap();
+            if gone == "self-symlink" {
+                symlink("a.md", &a).unwrap();
+            }
+
+            d.save_as(&b).unwrap();
+
+            assert_eq!(fs::read_to_string(&c).unwrap(), "old", "{gone}");
+            assert_eq!(fs::read_to_string(&b).unwrap(), "mine edited", "{gone}");
+            assert_eq!(fs::metadata(&b).unwrap().nlink(), 1, "{gone}");
+            assert_eq!(d.path(), Some(b.as_path()), "{gone}");
+        }
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn save_of_a_file_whose_acl_hides_its_metadata_fails_and_keeps_the_file() {
@@ -2095,20 +2122,67 @@ mod tests {
         Err(format!("hdiutil {args:?} failed: {}", stderr.trim()))
     }
 
+    /// Mounts an exFAT image in `dir`, or returns None after printing why a
+    /// test skips when hdiutil cannot mount one outside CI.
+    #[cfg(target_os = "macos")]
+    fn exfat_or_skip(dir: &Path, test: &str) -> Option<ExfatVolume> {
+        match ExfatVolume::mount(dir) {
+            Ok(volume) => Some(volume),
+            // libtest hides this message when the test passes, so CI fails instead.
+            Err(err) if std::env::var_os("CI").is_none() => {
+                eprintln!("{test} skipped: {err}");
+                None
+            }
+            Err(err) => panic!("{err}"),
+        }
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn save_keeps_the_hidden_flag_on_exfat() {
         let dir = scratch_dir("hidden-exfat");
-        let volume = match ExfatVolume::mount(&dir) {
-            Ok(volume) => volume,
-            // libtest hides this message when the test passes, so CI fails instead.
-            Err(err) if std::env::var_os("CI").is_none() => {
-                eprintln!("save_keeps_the_hidden_flag_on_exfat skipped: {err}");
-                return;
-            }
-            Err(err) => panic!("{err}"),
+        let Some(volume) = exfat_or_skip(&dir, "save_keeps_the_hidden_flag_on_exfat") else {
+            return;
         };
         assert_save_keeps_flags(&volume.0, libc::UF_HIDDEN);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn save_as_onto_a_file_on_another_volume_with_the_same_inode_number_replaces_it() {
+        use std::os::macos::fs::MetadataExt as _;
+        const TEST: &str =
+            "save_as_onto_a_file_on_another_volume_with_the_same_inode_number_replaces_it";
+        let dir = scratch_dir("save-as-other-volume");
+        let (one, two) = (dir.join("one"), dir.join("two"));
+        fs::create_dir(&one).unwrap();
+        fs::create_dir(&two).unwrap();
+        let Some(first) = exfat_or_skip(&one, TEST) else {
+            return;
+        };
+        let Some(second) = exfat_or_skip(&two, TEST) else {
+            return;
+        };
+        let a = first.0.join("a.md");
+        fs::write(&a, "mine").unwrap();
+        let inode = fs::metadata(&a).unwrap().st_ino();
+        // Fresh exFAT volumes hand out the same small inode numbers, but
+        // `.fseventsd` can take one first, so look for the match.
+        let target = (0..64)
+            .map(|i| second.0.join(format!("f{i}.md")))
+            .find(|path| {
+                fs::write(path, "old").unwrap();
+                fs::metadata(path).unwrap().st_ino() == inode
+            })
+            .expect("no file on the second volume got the first file's inode number");
+        set_flags(&target, libc::UF_HIDDEN);
+        let mut d = open_append(&a, " edited");
+
+        d.save_as(&target).unwrap();
+
+        assert_eq!(fs::read_to_string(&target).unwrap(), "mine edited");
+        let flags = fs::metadata(&target).unwrap().st_flags();
+        assert_eq!(flags & libc::UF_HIDDEN, 0, "flags kept: {flags:#x}");
     }
 
     #[cfg(unix)]
