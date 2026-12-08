@@ -72,18 +72,26 @@ impl RecoveryStore {
     /// are skipped and left on disk, since a newer Tern may own them. Leftover
     /// temp files are deleted. Never opens the user's files.
     pub fn recover(&self) -> io::Result<Vec<Recovered>> {
-        let dir = &self.session.dir;
-        let entries = match fs::read_dir(dir) {
+        let entries = match fs::read_dir(&self.session.dir) {
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
             entries => entries?,
         };
+        self.recover_from(
+            entries
+                .flatten()
+                .filter_map(|entry| entry.file_name().into_string().ok()),
+        )
+    }
+
+    /// `recover` over `names`, the folder's entries in the order `read_dir`
+    /// yields them. That listing is not a snapshot: other Terns create and
+    /// rename files while it runs.
+    fn recover_from(&self, names: impl IntoIterator<Item = String>) -> io::Result<Vec<Recovered>> {
+        let dir = &self.session.dir;
         let mut live = HashMap::new();
         let mut found = Vec::new();
         let mut leftovers = Vec::new();
-        for entry in entries.flatten() {
-            let Ok(name) = entry.file_name().into_string() else {
-                continue;
-            };
+        for name in names {
             let session = session_of(&name);
             if session == self.session.id
                 || *live
@@ -92,20 +100,22 @@ impl RecoveryStore {
             {
                 continue;
             }
+            let path = dir.join(&name);
             if name.starts_with('.') {
                 if name.ends_with(TEMP_SUFFIX) || name.ends_with(LOCK_SUFFIX) {
-                    leftovers.push(entry.path());
+                    leftovers.push(path);
                 }
                 continue;
             }
             if !name.ends_with(SUFFIX) {
                 continue;
             }
-            let Some(snapshot) = fs::read(entry.path()).ok().and_then(|bytes| decode(&bytes))
-            else {
+            let Some(snapshot) = fs::read(&path).ok().and_then(|bytes| decode(&bytes)) else {
                 continue;
             };
-            let modified = entry.metadata().and_then(|meta| meta.modified()).ok();
+            let modified = fs::symlink_metadata(&path)
+                .and_then(|meta| meta.modified())
+                .ok();
             found.push((modified, name, snapshot));
         }
         found.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
@@ -195,7 +205,13 @@ fn try_lock(file: &File) -> io::Result<bool> {
     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
         return Ok(true);
     }
-    let err = io::Error::last_os_error();
+    lock_failed(io::Error::last_os_error())
+}
+
+/// What a failed `flock` means: `Ok(false)` if another open file holds the
+/// lock.
+#[cfg(unix)]
+fn lock_failed(err: io::Error) -> io::Result<bool> {
     match err.kind() {
         io::ErrorKind::WouldBlock => Ok(false),
         _ => Err(err),
