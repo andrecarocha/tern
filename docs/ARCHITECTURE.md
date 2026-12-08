@@ -172,7 +172,9 @@ table cache key.
   lock file can't be opened, is logged and left for a later launch, and the
   others still open. The launch alert says how many were left. If listing the
   folder fails partway, the files it didn't reach stay for a later launch and
-  the alert says so. The folder is 0700 and its files 0600.
+  the alert says so. If launch can't list the folder at all, it opens no
+  snapshots and its alert says it couldn't read the folder. The snapshots stay
+  for a later launch. The folder is 0700 and its files 0600.
 
 ## Threading
 

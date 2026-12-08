@@ -108,25 +108,31 @@ fn recovery_dir() -> Option<PathBuf> {
 /// Recovery runs first, so opening a recovered file activates its recovered
 /// window instead of reading the file into a second one.
 fn launch(recovery: Option<PathBuf>, paths: Vec<PathBuf>, cx: &mut App) {
-    let scan = recovery
-        .map(|dir| enable_recovery(dir, cx))
-        .unwrap_or_default();
+    let (scan, unreadable) = match recovery.map(|dir| enable_recovery(dir, cx)) {
+        Some(Err(err)) => {
+            log::error!("couldn't read the recovery folder: {err}");
+            (RecoveryScan::default(), true)
+        }
+        scan => (scan.and_then(Result::ok).unwrap_or_default(), false),
+    };
     let reopened = reopen(scan.recovered, cx);
     open_paths(paths, cx);
     if workspaces(cx).next().is_none() {
         open_untitled(cx);
+    }
+    if unreadable {
+        let message = "Tern couldn’t read the recovery folder.";
+        let detail = "Unsaved documents may be waiting there for the next launch.";
+        return alert(PromptLevel::Warning, message, detail, cx);
     }
     announce_recovered(&reopened, scan.skipped, scan.incomplete, cx);
 }
 
 /// Turn on autosave into `dir` for every window opened from now on, and
 /// return what the last session left there.
-fn enable_recovery(dir: PathBuf, cx: &mut App) -> RecoveryScan {
+fn enable_recovery(dir: PathBuf, cx: &mut App) -> std::io::Result<RecoveryScan> {
     let store = RecoveryStore::new(dir);
-    let scan = store.recover().unwrap_or_else(|err| {
-        log::error!("couldn't read the recovery folder: {err}");
-        RecoveryScan::default()
-    });
+    let scan = store.recover();
     cx.set_global(Recovery(store));
     scan
 }
@@ -791,7 +797,8 @@ mod tests {
     async fn quit_after_dont_save_leaves_no_snapshot(cx: &mut TestAppContext) {
         let (dir, files) = scratch("quit-recovery", &["a.md"]);
         let recovery = dir.join("recovery");
-        cx.update(|cx| enable_recovery(recovery.clone(), cx));
+        cx.update(|cx| enable_recovery(recovery.clone(), cx))
+            .unwrap();
         let a = open(&files[0], cx);
         type_text(a, "x", cx);
         cx.executor().advance_clock(Duration::from_secs(2));
@@ -812,7 +819,8 @@ mod tests {
     ) {
         let (dir, files) = scratch("quit-cancel-recovery", &["a.md", "b.md"]);
         let recovery = dir.join("recovery");
-        cx.update(|cx| enable_recovery(recovery.clone(), cx));
+        cx.update(|cx| enable_recovery(recovery.clone(), cx))
+            .unwrap();
         let a = open(&files[0], cx);
         let b = open(&files[1], cx);
         type_text(a, "a", cx);
@@ -1072,6 +1080,40 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_recovery_folder_that_cannot_be_listed_is_announced_and_comes_back_later(
+        cx: &mut TestAppContext,
+    ) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (dir, _) = scratch("restore-unlistable", &[]);
+        let recovery = dir.join("recovery");
+        leave_snapshot(&recovery, None, "draft");
+        // Writable and searchable but not readable, so `read_dir` fails.
+        let mode = |mode| std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(&recovery, mode(0o300)).unwrap();
+
+        cx.update(|cx| launch(Some(recovery.clone()), Vec::new(), cx));
+        cx.run_until_parked();
+        let alert = cx.pending_prompt();
+        std::fs::set_permissions(&recovery, mode(0o700)).unwrap();
+        let (message, detail) = alert.expect("an alert about the folder");
+        assert_eq!(message, "Tern couldn’t read the recovery folder.");
+        assert_eq!(
+            detail,
+            "Unsaved documents may be waiting there for the next launch."
+        );
+        cx.simulate_prompt_answer("Ok");
+        assert_eq!(shown(cx), [(None, String::new(), false)]);
+        assert_eq!(snapshots(&recovery), ["draft"]);
+
+        cx.update(|cx| launch(Some(recovery.clone()), Vec::new(), cx));
+        cx.run_until_parked();
+        let (message, _) = cx.pending_prompt().expect("a recovery alert");
+        assert_eq!(message, "Tern recovered unsaved changes to “Untitled”.");
+        cx.simulate_prompt_answer("Ok");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[gpui::test]
     fn the_recovery_alert_counts_snapshots_left_for_the_next_launch(cx: &mut TestAppContext) {
         let reopened = |name: &str| Reopened {
             name: name.to_owned(),
@@ -1105,11 +1147,21 @@ mod tests {
     fn the_recovery_alert_says_when_it_couldnt_read_the_whole_folder(cx: &mut TestAppContext) {
         let unlisted = "Tern couldn’t read the whole recovery folder, so more unsaved \
                         documents may be waiting there for the next launch.";
-        let reopened = Reopened {
+        let reopened = || Reopened {
             name: "a.md".to_owned(),
             copy: None,
         };
-        cx.update(|cx| announce_recovered(&[reopened], 1, true, cx));
+        cx.update(|cx| announce_recovered(&[reopened()], 0, true, cx));
+        cx.run_until_parked();
+        let (message, detail) = cx.pending_prompt().expect("a recovery alert");
+        assert_eq!(message, "Tern recovered unsaved changes to “a.md”.");
+        assert_eq!(
+            detail,
+            format!("Save to keep them. Files on disk stay as they were until you do. {unlisted}")
+        );
+        cx.simulate_prompt_answer("Ok");
+
+        cx.update(|cx| announce_recovered(&[reopened()], 1, true, cx));
         cx.run_until_parked();
         let (message, detail) = cx.pending_prompt().expect("a recovery alert");
         assert_eq!(message, "Tern recovered unsaved changes to “a.md”.");
