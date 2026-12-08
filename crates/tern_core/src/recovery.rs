@@ -206,7 +206,7 @@ impl RecoveryStore {
             .rev()
             .map(|(_, snapshot)| {
                 snapshot
-                    .unchanged_file()
+                    .unchanged_file(FileKey::of)
                     .is_some_and(|file| bound.insert(file))
             })
             .collect();
@@ -538,7 +538,8 @@ pub struct FileKey(Key);
 /// missing one's name is folded.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Key {
-    /// The path with symlinks resolved, spelled as the volume stores it.
+    /// `canonicalize()`. On APFS and HFS+ every spelling of one file gives
+    /// one path, but on exFAT it can keep the spelling it was given.
     Found(PathBuf),
     /// The folder resolved and the name folded the way the volume compares
     /// names, since a recovered window can be bound to a file that was
@@ -561,6 +562,10 @@ impl FileKey {
         };
         Self(Key::Missing(missing))
     }
+
+    fn is_found(&self) -> bool {
+        matches!(self.0, Key::Found(_))
+    }
 }
 
 /// What a volume ignores when it compares two names.
@@ -569,6 +574,8 @@ impl FileKey {
 enum Ignores {
     Normalization,
     CaseAndNormalization,
+    /// Case-insensitive HFS+ also skips 16 invisible format characters.
+    HfsCaseAndNormalization,
 }
 
 /// `name` in `folder` folded the way the volume compares names, or `None`
@@ -585,10 +592,20 @@ fn ignores(folder: &Path) -> Option<Ignores> {
     use std::os::unix::ffi::OsStrExt as _;
 
     let folder = std::ffi::CString::new(folder.as_os_str().as_bytes()).ok()?;
+    let kind = fs_type(&folder);
     // SAFETY: `folder` is NUL-terminated and outlives the call.
-    if unsafe { libc::pathconf(folder.as_ptr(), libc::_PC_CASE_SENSITIVE) } == 0 {
-        return Some(Ignores::CaseAndNormalization);
+    let ignores_case = unsafe { libc::pathconf(folder.as_ptr(), libc::_PC_CASE_SENSITIVE) } == 0;
+    match (ignores_case, kind.as_deref()) {
+        (true, Some(b"hfs")) => Some(Ignores::HfsCaseAndNormalization),
+        (true, _) => Some(Ignores::CaseAndNormalization),
+        (false, Some(b"apfs" | b"hfs")) => Some(Ignores::Normalization),
+        (false, _) => None,
     }
+}
+
+/// The type of the volume holding `folder`, such as `apfs` or `hfs`.
+#[cfg(target_os = "macos")]
+fn fs_type(folder: &std::ffi::CStr) -> Option<Vec<u8>> {
     let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
     // SAFETY: `statfs` writes only into `stat` and reads the NUL-terminated
     // `folder`, which outlives the call.
@@ -598,7 +615,7 @@ fn ignores(folder: &Path) -> Option<Ignores> {
     // SAFETY: `statfs` succeeded, so it filled `stat`, and the kernel ends
     // `f_fstypename` with a NUL.
     let kind = unsafe { std::ffi::CStr::from_ptr(stat.assume_init_ref().f_fstypename.as_ptr()) };
-    matches!(kind.to_bytes(), b"apfs" | b"hfs").then_some(Ignores::Normalization)
+    Some(kind.to_bytes().to_vec())
 }
 
 #[cfg(target_os = "macos")]
@@ -611,6 +628,13 @@ fn fold(name: &str, ignores: Ignores) -> Option<String> {
         kCFStringNormalizationFormD,
     };
 
+    let skipped: String;
+    let name = if ignores == Ignores::HfsCaseAndNormalization {
+        skipped = name.chars().filter(|c| !hfs_skips(*c)).collect();
+        &skipped
+    } else {
+        name
+    };
     let name = CFString::new(name);
     // SAFETY: `name` is a valid CFString for the copy. The copy is a new
     // mutable string that only this block touches, and `wrap_under_create_rule`
@@ -621,7 +645,7 @@ fn fold(name: &str, ignores: Ignores) -> Option<String> {
             return None;
         }
         CFStringNormalize(folded, kCFStringNormalizationFormD);
-        if ignores == Ignores::CaseAndNormalization {
+        if ignores != Ignores::Normalization {
             // Folding can leave a decomposed string out of order, so
             // normalize again after it.
             CFStringFold(folded, kCFCompareCaseInsensitive, std::ptr::null());
@@ -629,6 +653,16 @@ fn fold(name: &str, ignores: Ignores) -> Option<String> {
         }
         Some(CFString::wrap_under_create_rule(folded).to_string())
     }
+}
+
+/// The characters case-insensitive HFS+ leaves out when it compares names,
+/// measured on an HFS+ disk image over every code point.
+#[cfg(target_os = "macos")]
+fn hfs_skips(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200C}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{206A}'..='\u{206F}' | '\u{FEFF}'
+    )
 }
 
 /// Elsewhere names compare as spelled, as Linux file systems do.
@@ -952,10 +986,17 @@ struct Snapshot {
 impl Snapshot {
     /// The file's key, if this snapshot was bound to it and it still looks
     /// as it did when the snapshot was taken.
-    fn unchanged_file(&self) -> Option<FileKey> {
+    /// `key_of` is `FileKey::of`, or in a test one that changes the file first.
+    fn unchanged_file(&self, key_of: impl FnOnce(&Path) -> FileKey) -> Option<FileKey> {
         let path = self.path.as_deref()?;
         let stamp = self.stamp?;
-        (Stamp::of(path).ok() == Some(stamp)).then(|| FileKey::of(path))
+        if Stamp::of(path).ok() != Some(stamp) {
+            return None;
+        }
+        // A found file and a missing one get different keys. A file created
+        // or deleted since the stamp would let another snapshot bind it too.
+        let key = key_of(path);
+        (key.is_found() == (stamp != Stamp::Missing)).then_some(key)
     }
 
     fn into_document(self, bind: bool) -> Document {
@@ -1801,7 +1842,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn a_volume_that_tells_case_apart_still_matches_normalization() {
-        let key = |name, ignores| fold(name, ignores).unwrap();
+        let key = |name: &str, ignores| fold(name, ignores).unwrap();
         let normalization = Ignores::Normalization;
         assert_eq!(
             key("cafe\u{301}.md", normalization),
@@ -1810,6 +1851,62 @@ mod tests {
         assert_ne!(key("DOC.md", normalization), key("doc.md", normalization));
         let both = Ignores::CaseAndNormalization;
         assert_eq!(key("CAFE\u{301}.MD", both), key("caf\u{e9}.md", both));
+        assert_ne!(key("a\u{200d}b.md", both), key("ab.md", both));
+        let hfs = Ignores::HfsCaseAndNormalization;
+        assert_eq!(key("CAFE\u{301}.MD", hfs), key("caf\u{e9}.md", hfs));
+        for skipped in [
+            '\u{200c}', '\u{200f}', '\u{202a}', '\u{202e}', '\u{206a}', '\u{206f}', '\u{feff}',
+        ] {
+            assert_eq!(
+                key(&format!("A{skipped}B.md"), hfs),
+                key("ab.md", hfs),
+                "{skipped:?}"
+            );
+        }
+        for kept in [
+            '\u{200b}', '\u{2010}', '\u{2029}', '\u{202f}', '\u{2069}', '\u{2070}', '\u{fefe}',
+        ] {
+            assert_ne!(
+                key(&format!("a{kept}b.md"), hfs),
+                key("ab.md", hfs),
+                "{kept:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_file_created_or_deleted_while_its_snapshot_is_checked_does_not_bind() {
+        let dir = folder("changed-while-checked");
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("doc.md");
+        let snapshot = |stamp| Snapshot {
+            path: Some(file.clone()),
+            stamp: Some(stamp),
+            text: String::new(),
+        };
+
+        let missing = snapshot(Stamp::Missing);
+        assert_eq!(
+            missing.unchanged_file(FileKey::of),
+            Some(FileKey::of(&file))
+        );
+        let created = missing.unchanged_file(|path| {
+            fs::write(path, "").unwrap();
+            FileKey::of(path)
+        });
+        assert_eq!(created, None);
+
+        let present = snapshot(Stamp::of(&file).unwrap());
+        assert_eq!(
+            present.unchanged_file(FileKey::of),
+            Some(FileKey::of(&file))
+        );
+        let deleted = present.unchanged_file(|path| {
+            fs::remove_file(path).unwrap();
+            FileKey::of(path)
+        });
+        assert_eq!(deleted, None);
+        fs::remove_dir_all(dir).ok();
     }
 
     #[cfg(target_os = "macos")]
@@ -1897,6 +1994,7 @@ mod tests {
     fn file_keys_match_when_the_volume_names_one_file() {
         let case_sensitive_apfs = Volume::attach("cs-apfs", "Case-sensitive APFS");
         let hfs = Volume::attach("hfs", "HFS+");
+        let case_sensitive_hfs = Volume::attach("cs-hfs", "Case-sensitive HFS+");
         let default = folder("volume-default");
         fs::create_dir_all(&default).unwrap();
         // A missing name can only be folded, not looked up, and HFS+ folds
@@ -1906,12 +2004,15 @@ mod tests {
             (default.as_path(), true),
             (case_sensitive_apfs.mount.as_path(), true),
             (hfs.mount.as_path(), false),
+            (case_sensitive_hfs.mount.as_path(), true),
         ] {
             for (i, (a, b)) in [
                 ("DOC.md", "doc.md"),
                 ("cafe\u{301}.md", "caf\u{e9}.md"),
                 ("Stra\u{df}e.md", "strasse.md"),
                 ("\u{b5}.md", "\u{3bc}.md"),
+                ("ab.md", "a\u{200d}b.md"),
+                ("ab.md", "a\u{feff}b.md"),
             ]
             .into_iter()
             .enumerate()
