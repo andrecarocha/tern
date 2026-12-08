@@ -13,7 +13,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{self, Write as _};
+use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
@@ -75,7 +75,8 @@ impl RecoveryStore {
     /// otherwise it comes back as an unbound copy, so ⌘S asks for a path
     /// instead of writing the file. Invalid files are left on disk, since a
     /// newer Tern may own them. A snapshot that can't be read, locked or moved
-    /// now is left for a later launch and counted in `skipped`. Leftover temp
+    /// now, or whose Tern's lock file can't be opened, is left for a later
+    /// launch and counted in `skipped`. Leftover temp
     /// files are deleted.
     /// Never opens the user's files.
     pub fn recover(&self) -> io::Result<RecoveryScan> {
@@ -108,14 +109,23 @@ impl RecoveryStore {
                 continue;
             }
             let session = session_of(&name);
-            if session == self.session.id
-                || *live
-                    .entry(session.to_owned())
-                    .or_insert_with(|| is_live(dir, session))
-            {
+            if session == self.session.id {
                 continue;
             }
             let path = dir.join(&name);
+            match live
+                .entry(session.to_owned())
+                .or_insert_with(|| liveness(dir, session))
+            {
+                Liveness::Gone => {}
+                Liveness::Running => continue,
+                Liveness::Unknown => {
+                    if !name.starts_with('.') && name.ends_with(SUFFIX) {
+                        skipped += 1;
+                    }
+                    continue;
+                }
+            }
             if name.starts_with('.') {
                 if name.ends_with(TEMP_SUFFIX) || name.ends_with(LOCK_SUFFIX) {
                     leftovers.push(path);
@@ -125,7 +135,7 @@ impl RecoveryStore {
             if !name.ends_with(SUFFIX) {
                 continue;
             }
-            let bytes = match fs::read(&path) {
+            let (modified, bytes) = match read_with_mtime(&path) {
                 // Another Tern took it after the listing.
                 Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
                 Err(err) => {
@@ -133,14 +143,11 @@ impl RecoveryStore {
                     skipped += 1;
                     continue;
                 }
-                Ok(bytes) => bytes,
+                Ok(read) => read,
             };
             let Some(snapshot) = decode(&bytes) else {
                 continue;
             };
-            let modified = fs::symlink_metadata(&path)
-                .and_then(|meta| meta.modified())
-                .ok();
             found.push((modified, name, snapshot));
         }
         found.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
@@ -223,8 +230,9 @@ impl RecoveryStore {
 pub struct RecoveryScan {
     /// Every snapshot taken into this session, oldest first.
     pub recovered: Vec<Recovered>,
-    /// How many snapshots couldn't be read or taken now. They stay on disk
-    /// for the next launch. One another Tern took is not counted.
+    /// How many snapshots couldn't be read or taken now, or belong to a Tern
+    /// whose lock couldn't be opened. They stay on disk for the next launch.
+    /// One another Tern took is not counted.
     pub skipped: usize,
 }
 
@@ -359,16 +367,50 @@ fn held_at(_: &File, path: &Path) -> io::Result<bool> {
     path.try_exists()
 }
 
-/// Whether the Tern that owns `session` may still be running. A session
-/// without a lock file is gone, since a session locks before it writes.
-fn is_live(dir: &Path, session: &str) -> bool {
-    // Shared, so two launches probing one dead session at once don't take
-    // each other's probe for the running Tern. Readable: on NFS, Linux
-    // emulates `flock` with `fcntl` locks, and a shared one needs a
-    // descriptor open for reading.
+/// The bytes of `path` and its modification time, from one open file, so
+/// they describe the same file even if another Tern renames it meanwhile.
+fn read_with_mtime(path: &Path) -> io::Result<(SystemTime, Vec<u8>)> {
+    let mut file = File::open(path)?;
+    let modified = file.metadata()?.modified()?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok((modified, bytes))
+}
+
+/// Whether the Tern that owns a session may still be running.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Liveness {
+    Gone,
+    Running,
+    /// Its lock file exists but can't be opened. A running Tern's normally
+    /// can, so its snapshots are counted as skipped rather than silently
+    /// kept.
+    Unknown,
+}
+
+/// A session without a lock file is gone, since a session locks before it
+/// writes.
+fn liveness(dir: &Path, session: &str) -> Liveness {
+    // Readable: on NFS, Linux emulates `flock` with `fcntl` locks, and a
+    // shared one needs a descriptor open for reading.
     match File::open(lock_file(dir, session)) {
-        Err(err) => err.kind() != io::ErrorKind::NotFound,
-        Ok(file) => !try_lock(&file, Lock::Shared).unwrap_or(false),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Liveness::Gone,
+        Err(err) => {
+            log::error!("couldn't check the recovery session {session}: {err}");
+            Liveness::Unknown
+        }
+        Ok(file) => probed(try_lock(&file, Lock::Shared)),
+    }
+}
+
+/// What a shared lock on a session's lock file says. Shared, so two launches
+/// probing one dead session at once don't take each other's probe for the
+/// running Tern. An error counts as running and isn't reported: `ENOLCK` on
+/// a local disk can hit a running Tern's lock for a moment.
+fn probed(lock: io::Result<bool>) -> Liveness {
+    match lock {
+        Ok(true) => Liveness::Gone,
+        Ok(false) | Err(_) => Liveness::Running,
     }
 }
 
@@ -1528,6 +1570,18 @@ mod tests {
         assert_eq!(failed(libc::EIO, true), None);
     }
 
+    #[test]
+    fn a_lock_that_cannot_be_probed_reads_as_a_running_tern() {
+        assert_eq!(probed(Ok(true)), Liveness::Gone);
+        assert_eq!(
+            probed(Ok(false)),
+            Liveness::Running,
+            "another Tern holds it"
+        );
+        let out_of_locks = io::Error::from_raw_os_error(libc::ENOLCK);
+        assert_eq!(probed(Err(out_of_locks)), Liveness::Running);
+    }
+
     #[cfg(unix)]
     #[test]
     fn the_temp_folder_is_a_local_disk() {
@@ -2023,7 +2077,7 @@ mod tests {
 
         // While the first lists the folder, the second checks whether the
         // newer snapshot's session is running. It holds that session's lock
-        // for the check, as `is_live` does, exactly when the first checks it.
+        // for the check, as `liveness` does, exactly when the first checks it.
         let probe = std::cell::RefCell::new(None::<File>);
         let lock_path = lock_file(&recovery, &newer_session);
         let listing = [older.clone()]
@@ -2139,6 +2193,27 @@ mod tests {
         assert!(one.capture(&first).unwrap().write().is_err());
         assert_eq!(snapshot_texts(&dir), ["window two"]);
         drop((store, one, two));
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_session_whose_lock_cannot_be_opened_is_left_alone_and_counted() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = folder("unopenable-lock");
+        let first = RecoveryStore::new(&dir);
+        let slot = first.slot();
+        assert!(slot.capture(&edited("draft")).unwrap().write().unwrap());
+        let lock = lock_file(&dir, &first.session.id);
+        fs::set_permissions(&lock, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let scan = RecoveryStore::new(&dir).recover().unwrap();
+        fs::set_permissions(&lock, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(scan.recovered.is_empty());
+        assert_eq!(scan.skipped, 1, "the user hears about it");
+        assert!(lock.exists());
+        assert_eq!(snapshot_texts(&dir), ["draft"]);
+        drop((first, slot));
         fs::remove_dir_all(dir).ok();
     }
 }
