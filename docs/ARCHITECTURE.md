@@ -153,17 +153,17 @@ table cache key.
   snapshot in a dirty window before the launch paths open, so opening a
   recovered file activates its recovered window. One alert follows.
   Each snapshot records the file's modification time and length. If the file
-  changed or disappeared after the snapshot, the window opens unbound as
-  "name (recovered)", and saving it asks for a new path. When several crashed
-  Terns left snapshots of one file, only the newest binds to it and the
-  others open as copies too. The newest is picked among the snapshots this
-  launch takes and those another Tern launching at the same moment took
-  first. One left on disk after an error doesn't count. Each running Tern is
-  a session: its files are named after it, and it holds an `flock` on
-  `.<session>.lock` until it exits or dies. Launch takes only the files of
-  sessions whose lock is free, so a second Tern on the same folder leaves a
-  running one's snapshots alone. Launch checks with a shared lock, so two
-  launches checking one session at once don't mistake each other's check
+  changed or disappeared after the snapshot, the window opens unbound as "name
+  (recovered)", and saving it asks for a new path. When several crashed Terns
+  left snapshots of one file, only the newest snapshot whose file is unchanged
+  binds to it, and the others open as copies too. It is picked among the
+  snapshots this launch takes and those another Tern launching at the same
+  moment took first. One left on disk after an error doesn't count. Each
+  running Tern is a session: its files are named after it, and it holds an
+  `flock` on `.<session>.lock` until it exits or dies. Launch takes only the
+  files of sessions whose lock is free, so a second Tern on the same folder
+  leaves a running one's snapshots alone. Launch checks with a shared lock, so
+  two launches checking one session at once don't mistake each other's check
   for a running Tern. On a file system without `flock` (some network mounts),
   every other session counts as gone, as on non-Unix systems. If the folder is
   deleted while Tern runs, the next snapshot write finds its lock file gone or

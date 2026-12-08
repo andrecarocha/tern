@@ -197,35 +197,31 @@ impl RecoveryStore {
             }
         }
 
-        // Newest first, so only the newest snapshot of a file binds to it,
-        // here or in the Tern that took it. One left on disk can't be reopened
-        // now, so it takes no file.
+        // Newest first, so only the newest snapshot whose file is unchanged
+        // binds to it, here or in the Tern that took it. One left on disk
+        // can't be reopened now, so it takes no file.
         let mut bound = HashSet::new();
-        let binds: Vec<bool> = contenders
+        let copies: Vec<Option<CopyReason>> = contenders
             .iter()
             .rev()
             .map(|(_, snapshot)| {
-                snapshot
-                    .unchanged_file(FileKey::of)
-                    .is_some_and(|file| bound.insert(file))
+                let path = snapshot.path.as_deref()?;
+                if snapshot.stamp.is_none() {
+                    return Some(CopyReason::WasCopy);
+                }
+                match snapshot.unchanged_file(FileKey::of) {
+                    Some(file) => (!bound.insert(file)).then_some(CopyReason::NewerSnapshot),
+                    None if bound.contains(&FileKey::of(path)) => Some(CopyReason::NewerSnapshot),
+                    None => Some(CopyReason::FileChanged),
+                }
             })
             .collect();
         let recovered = contenders
             .into_iter()
-            .zip(binds.into_iter().rev())
-            .filter_map(|((taken, snapshot), binds)| {
+            .zip(copies.into_iter().rev())
+            .filter_map(|((taken, snapshot), copy)| {
                 let (id, generation) = taken?;
-                let copy = match &snapshot.path {
-                    Some(path) if !binds => Some(if snapshot.stamp.is_none() {
-                        CopyReason::WasCopy
-                    } else if bound.contains(&FileKey::of(path)) {
-                        CopyReason::NewerSnapshot
-                    } else {
-                        CopyReason::FileChanged
-                    }),
-                    _ => None,
-                };
-                let document = snapshot.into_document(binds);
+                let document = snapshot.into_document(copy.is_none());
                 let body = Body::of(&document);
                 let state = SlotState {
                     floor: body.version,
@@ -967,7 +963,7 @@ pub struct Recovered {
 pub enum CopyReason {
     /// The file changed or went missing after the snapshot was taken.
     FileChanged,
-    /// A newer recovered snapshot is bound to the same file.
+    /// A newer recovered snapshot whose file is unchanged is bound to it.
     NewerSnapshot,
     /// The snapshot was never bound to the file: the window already held a
     /// "(recovered)" copy, or the file couldn't be checked when it was taken.
@@ -1774,6 +1770,79 @@ mod tests {
             ]
         );
         assert!(!file.exists());
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_newest_snapshot_whose_file_changed_says_so_when_an_older_one_binds() {
+        let dir = folder("newest-changed");
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("doc.md");
+        let recovery = dir.join("recovery");
+
+        // One Tern made changes while doc.md was deleted, another after it
+        // came back. It was deleted again before launch.
+        let now = SystemTime::now();
+        for (edit, age) in [("older", 60), ("newer", 30)] {
+            fs::write(&file, "").unwrap();
+            let mut document = Document::open(&file).unwrap();
+            document.insert(edit);
+            if edit == "older" {
+                fs::remove_file(&file).unwrap();
+            }
+            let slot = RecoveryStore::new(&recovery).slot();
+            assert!(slot.capture(&document).unwrap().write().unwrap());
+            File::options()
+                .write(true)
+                .open(slot.file())
+                .unwrap()
+                .set_modified(now - std::time::Duration::from_secs(age))
+                .unwrap();
+        }
+        fs::remove_file(&file).unwrap();
+
+        let scan = RecoveryStore::new(&recovery).recover().unwrap();
+        assert_eq!(
+            shown(&scan),
+            [
+                (Some(file.as_path()), "older".to_owned(), None),
+                (None, "newer".to_owned(), Some(CopyReason::FileChanged)),
+            ]
+        );
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn an_older_snapshot_whose_file_changed_says_a_newer_one_binds_it() {
+        let dir = folder("older-changed");
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("doc.md");
+        let recovery = dir.join("recovery");
+
+        // The file changed on disk between two Terns' changes to it.
+        let now = SystemTime::now();
+        for (on_disk, edit, age) in [("a", "older ", 60), ("bb", "newer ", 30)] {
+            fs::write(&file, on_disk).unwrap();
+            let mut document = Document::open(&file).unwrap();
+            document.insert(edit);
+            let slot = RecoveryStore::new(&recovery).slot();
+            assert!(slot.capture(&document).unwrap().write().unwrap());
+            File::options()
+                .write(true)
+                .open(slot.file())
+                .unwrap()
+                .set_modified(now - std::time::Duration::from_secs(age))
+                .unwrap();
+        }
+
+        let scan = RecoveryStore::new(&recovery).recover().unwrap();
+        assert_eq!(
+            shown(&scan),
+            [
+                (None, "older a".to_owned(), Some(CopyReason::NewerSnapshot)),
+                (Some(file.as_path()), "newer bb".to_owned(), None),
+            ]
+        );
         fs::remove_dir_all(dir).ok();
     }
 

@@ -228,8 +228,8 @@ fn announce_recovered(reopened: &[Reopened], skipped: usize, incomplete: bool, c
             )
         }
         _ => {
-            detail += " When more than one window had changes to a file, all but the newest \
-                       open as “(recovered)” copies."
+            detail += " When another window has newer changes to the same file, the older \
+                       ones open as “(recovered)” copies."
         }
     }
     match copies(CopyReason::WasCopy).as_slice() {
