@@ -16,7 +16,7 @@ use gpui::{
     PathPromptOptions, PromptLevel, SystemMenuType, TitlebarOptions, WindowBounds, WindowHandle,
     WindowId, WindowOptions, actions, point, prelude::*, px, size,
 };
-use tern_core::{Document, Recovered, RecoverySlot, RecoveryStore};
+use tern_core::{CopyReason, Document, Recovered, RecoverySlot, RecoveryStore};
 
 use crate::editor::*;
 use crate::workspace::{CloseOutcome, Workspace};
@@ -125,26 +125,27 @@ fn enable_recovery(dir: PathBuf, cx: &mut App) -> Vec<Recovered> {
     recovered
 }
 
-/// A window `reopen` showed: the name of its file (or Untitled), and whether
-/// that file changed since, so the window holds an unbound copy.
+/// A window `reopen` showed: the name of its file (or Untitled), and why the
+/// window holds an unbound copy of that file, if it does.
 struct Reopened {
     name: String,
-    copy: bool,
+    copy: Option<CopyReason>,
 }
 
 /// Reopen each recovered document as an unsaved window.
 fn reopen(recovered: Vec<Recovered>, cx: &mut App) -> Vec<Reopened> {
     recovered
         .into_iter()
-        .filter_map(|Recovered { document, slot }| {
+        .filter_map(|recovered| {
+            let document = &recovered.document;
             let file = document.path().or(document.recovered_from());
             let reopened = Reopened {
                 name: file
                     .and_then(Path::file_name)
                     .map_or_else(|| "Untitled".into(), |n| n.to_string_lossy().into_owned()),
-                copy: document.recovered_from().is_some(),
+                copy: recovered.copy,
             };
-            show_window(document, Some(slot), cx)
+            show_window(recovered.document, Some(recovered.slot), cx)
                 .inspect_err(|err| eprintln!("tern: failed to open window: {err:#}"))
                 .ok()
                 .map(|_| reopened)
@@ -160,23 +161,41 @@ fn announce_recovered(reopened: &[Reopened], cx: &mut App) {
         all => format!("Tern recovered unsaved changes to {} documents.", all.len()),
     };
     let mut detail = "Save to keep them. Files on disk stay as they were until you do.".to_owned();
-    let copies: Vec<&str> = reopened
-        .iter()
-        .filter(|r| r.copy)
-        .map(|r| r.name.as_str())
-        .collect();
-    match copies.as_slice() {
+    let copies = |reason| -> Vec<&str> {
+        reopened
+            .iter()
+            .filter(|r| r.copy == Some(reason))
+            .map(|r| r.name.as_str())
+            .collect()
+    };
+    match copies(CopyReason::FileChanged).as_slice() {
         [] => {}
         [name] => {
             detail += &format!(
-                " “{name}” changed on disk after these changes were made, so they open as \
-                 “{name} (recovered)”, and saving them asks for a new name."
+                " “{name}” changed or is missing on disk since these changes were made, so \
+                 they open as “{name} (recovered)”."
             )
         }
         _ => {
-            detail += " Files that changed on disk after the changes were made open as \
-                       “(recovered)” copies, and saving a copy asks for a new name."
+            detail += " Files that changed or are missing on disk since the changes were made \
+                       open as “(recovered)” copies."
         }
+    }
+    match copies(CopyReason::NewerSnapshot).as_slice() {
+        [] => {}
+        [name] => {
+            detail += &format!(
+                " Another window has newer changes to “{name}”, so the older ones open as \
+                 “{name} (recovered)”."
+            )
+        }
+        _ => {
+            detail += " When more than one window had changes to a file, all but the newest \
+                       open as “(recovered)” copies."
+        }
+    }
+    if reopened.iter().any(|r| r.copy.is_some()) {
+        detail += " Saving a copy asks for a new name.";
     }
     alert(PromptLevel::Info, &message, &detail, cx);
 }
