@@ -155,20 +155,22 @@ table cache key.
   Terns left snapshots of one file, only the newest binds to it and the
   others open as copies too. The newest is picked among the snapshots this
   launch takes and those another Tern launching at the same moment took
-  first. One left on disk after an error doesn't count. Each running Tern is a session: its files are
-  named after it, and it holds an `flock` on `.<session>.lock` until it exits
-  or dies. Launch takes only the files of sessions whose lock is free, so a
-  second Tern on the same folder leaves a running one's snapshots alone. On a
-  file system without `flock` (some network mounts), every other session
-  counts as gone, as on non-Unix systems. If the folder is deleted while Tern
-  runs, the next snapshot write finds its lock file gone or replaced, makes
-  the folder again, locks again, and writes every window's snapshot again,
-  edited since or not. A write that has nothing new to save checks too, so
-  the quit flush puts every snapshot back even when no window was edited
-  after the folder went. A session that never wrote makes no folder. A
-  snapshot that launch can't read, lock or move is logged and left for a
-  later launch, and the others still open. The launch alert says how many
-  were left. The folder is 0700 and its files 0600.
+  first. One left on disk after an error doesn't count. Each running Tern is
+  a session: its files are named after it, and it holds an `flock` on
+  `.<session>.lock` until it exits or dies. Launch takes only the files of
+  sessions whose lock is free, so a second Tern on the same folder leaves a
+  running one's snapshots alone. Launch checks with a shared lock, so two
+  launches checking one session at once don't mistake each other's check
+  for a running Tern. On a file system without `flock` (some network mounts),
+  every other session counts as gone, as on non-Unix systems. If the folder is
+  deleted while Tern runs, the next snapshot write finds its lock file gone or
+  replaced, makes the folder again, locks again, and writes every window's
+  snapshot again, edited since or not. A write that has nothing new to save
+  checks too, so the quit flush puts every snapshot back even when no window
+  was edited after the folder went. A session that never wrote makes no
+  folder. A snapshot that launch can't read, lock or move is logged and left
+  for a later launch, and the others still open. The launch alert says how
+  many were left. The folder is 0700 and its files 0600.
 
 ## Threading
 

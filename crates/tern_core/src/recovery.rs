@@ -316,7 +316,7 @@ impl Session {
             .create(true)
             .truncate(false)
             .open(&staged)?;
-        if !try_lock(&file)? {
+        if !try_lock(&file, Lock::Exclusive)? {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "another process holds this recovery session",
@@ -362,22 +362,34 @@ fn held_at(_: &File, path: &Path) -> io::Result<bool> {
 /// Whether the Tern that owns `session` may still be running. A session
 /// without a lock file is gone, since a session locks before it writes.
 fn is_live(dir: &Path, session: &str) -> bool {
-    // Writable: on NFS, Linux emulates `flock` with `fcntl` locks, and an
-    // exclusive one needs a descriptor open for writing.
-    match File::options().write(true).open(lock_file(dir, session)) {
+    // Shared, so two launches probing one dead session at once don't take
+    // each other's probe for the running Tern. Readable: on NFS, Linux
+    // emulates `flock` with `fcntl` locks, and a shared one needs a
+    // descriptor open for reading.
+    match File::open(lock_file(dir, session)) {
         Err(err) => err.kind() != io::ErrorKind::NotFound,
-        Ok(file) => !try_lock(&file).unwrap_or(false),
+        Ok(file) => !try_lock(&file, Lock::Shared).unwrap_or(false),
     }
 }
 
-/// Take an exclusive lock on `file` without waiting; `Ok(false)` if another
-/// open file holds it. The lock is released when the file is closed, which
-/// the kernel also does when the process dies.
+#[derive(Clone, Copy)]
+enum Lock {
+    Shared,
+    Exclusive,
+}
+
+/// Take `lock` on `file` without waiting; `Ok(false)` if another open file
+/// holds a lock that conflicts with it. The lock is released when the file is
+/// closed, which the kernel also does when the process dies.
 #[cfg(unix)]
-fn try_lock(file: &File) -> io::Result<bool> {
+fn try_lock(file: &File, lock: Lock) -> io::Result<bool> {
     use std::os::fd::AsRawFd as _;
+    let operation = match lock {
+        Lock::Shared => libc::LOCK_SH,
+        Lock::Exclusive => libc::LOCK_EX,
+    };
     // SAFETY: `flock` only uses the descriptor, which `file` keeps open.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+    if unsafe { libc::flock(file.as_raw_fd(), operation | libc::LOCK_NB) } == 0 {
         return Ok(true);
     }
     lock_failed(io::Error::last_os_error(), || on_local_disk(file))
@@ -431,7 +443,7 @@ fn on_local_disk(_: &File) -> bool {
 
 /// Without `flock`, every Tern assumes it is the only one.
 #[cfg(not(unix))]
-fn try_lock(_: &File) -> io::Result<bool> {
+fn try_lock(_: &File, _: Lock) -> io::Result<bool> {
     Ok(true)
 }
 
@@ -1996,6 +2008,64 @@ mod tests {
             .unwrap();
         assert!(third.recovered.is_empty());
         assert_eq!(third.skipped, 0);
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn two_launches_checking_one_crashed_session_at_once_bind_one_window_to_the_file() {
+        use std::os::fd::AsRawFd as _;
+        let (dir, file, recovery, [older, newer]) = two_snapshots_of_one_file("probe-race");
+        let newer_session = session_of(&newer).to_owned();
+        assert_ne!(session_of(&older), newer_session, "two crashed sessions");
+        let first = RecoveryStore::new(&recovery);
+        let second = RecoveryStore::new(&recovery);
+
+        // While the first lists the folder, the second checks whether the
+        // newer snapshot's session is running. It holds that session's lock
+        // for the check, as `is_live` does, exactly when the first checks it.
+        let probe = std::cell::RefCell::new(None::<File>);
+        let lock_path = lock_file(&recovery, &newer_session);
+        let listing = [older.clone()]
+            .into_iter()
+            .chain(
+                std::iter::once_with(|| {
+                    let held = File::open(&lock_path).unwrap();
+                    // SAFETY: `flock` only uses the descriptor, which `held`
+                    // keeps open.
+                    let locked =
+                        unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) };
+                    assert_eq!(locked, 0);
+                    *probe.borrow_mut() = Some(held);
+                    None
+                })
+                .flatten(),
+            )
+            .chain([newer.clone()])
+            .chain(
+                std::iter::once_with(|| {
+                    probe.borrow_mut().take();
+                    None
+                })
+                .flatten(),
+            );
+        let first_scan = first.recover_from(listing).unwrap();
+        let second_scan = second.recover().unwrap();
+
+        assert_eq!(
+            shown(&first_scan),
+            [
+                (
+                    None,
+                    "older on disk".to_owned(),
+                    Some(CopyReason::NewerSnapshot)
+                ),
+                (Some(file.as_path()), "newer on disk".to_owned(), None),
+            ]
+        );
+        assert!(second_scan.recovered.is_empty());
+        assert_eq!(first_scan.skipped, 0);
+        assert_eq!(second_scan.skipped, 0);
         fs::remove_dir_all(dir).ok();
     }
 
