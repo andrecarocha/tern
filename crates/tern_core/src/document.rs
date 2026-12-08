@@ -582,10 +582,15 @@ fn write_file(path: &Path, buffer: &Buffer) -> io::Result<()> {
     let target = resolve_symlinks(path)?;
     let original = fs::metadata(&target).ok();
     let mut temp = TempFile::create_beside(&target, original.is_some())?;
+    #[cfg(target_os = "macos")]
+    let inherited_acl = macos::take_acl(&temp.file, &temp.path);
     write_text(&mut temp.file, buffer)?;
     let Some(meta) = &original else {
         temp.file.sync_all()?;
-        return temp.rename_to(&target);
+        temp.rename_to(&target)?;
+        #[cfg(target_os = "macos")]
+        macos::set_acl(inherited_acl, &temp.file, &target);
+        return Ok(());
     };
     if has_other_hard_links(meta) {
         temp.file.sync_all()?;
@@ -593,11 +598,11 @@ fn write_file(path: &Path, buffer: &Buffer) -> io::Result<()> {
     }
     copy_group_and_mode(meta, &temp.file, &target);
     #[cfg(target_os = "macos")]
-    let source = macos::copy_attributes(meta, &temp.file, &target);
+    let acl = macos::copy_attributes(meta, &temp.file, &target);
     temp.file.sync_all()?;
     temp.rename_to(&target)?;
     #[cfg(target_os = "macos")]
-    macos::copy_acl(source, &temp.file, &target);
+    macos::copy_flags_and_acl(meta, acl, &temp.file, &target);
     Ok(())
 }
 
@@ -679,21 +684,28 @@ impl TempFile {
         }
         #[cfg(not(unix))]
         let _ = private;
-        loop {
+        const MAX_ATTEMPTS: usize = 1000;
+        for _ in 0..MAX_ATTEMPTS {
             let n = NEXT.fetch_add(1, Ordering::Relaxed);
             let path = dir.join(format!(".{name}.{}-{n}.tern-tmp", std::process::id()));
             match options.open(&path) {
-                Ok(file) => {
-                    return Ok(Self {
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                result => {
+                    return result.map(|file| Self {
                         path,
                         file,
                         remove_on_drop: true,
                     });
                 }
-                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(err) => return Err(err),
             }
         }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!(
+                "{MAX_ATTEMPTS} temp file names in {} were taken",
+                dir.display()
+            ),
+        ))
     }
 
     fn rename_to(&mut self, target: &Path) -> io::Result<()> {
@@ -759,6 +771,7 @@ fn copy_group_and_mode(meta: &fs::Metadata, file: &fs::File, target: &Path) {
 
 #[cfg(target_os = "macos")]
 mod macos {
+    use std::ffi::{c_int, c_void};
     use std::fs;
     use std::io;
     use std::os::fd::AsRawFd as _;
@@ -771,18 +784,81 @@ mod macos {
     /// append-only are left out because they would block the next save.
     const KEPT_FLAGS: u32 = libc::UF_HIDDEN | libc::UF_NODUMP;
 
-    /// Copies the user flags, the creation date and the extended attributes
-    /// (Finder tags among them), and returns `target` opened for the ACL copy.
-    /// Not `COPYFILE_METADATA`: it also copies the old mtime.
+    // The libc crate does not declare the ACL functions.
+    unsafe extern "C" {
+        fn acl_init(count: c_int) -> *mut c_void;
+        fn acl_get_fd(fd: c_int) -> *mut c_void;
+        fn acl_set_fd(fd: c_int, acl: *mut c_void) -> c_int;
+        fn acl_free(acl: *mut c_void) -> c_int;
+    }
+
+    /// A file's ACL, entries marked inherited included.
+    pub(super) struct Acl(*mut c_void);
+
+    impl Acl {
+        /// `None` when the file has no ACL.
+        fn read(file: &fs::File) -> io::Result<Option<Self>> {
+            let acl = unsafe { acl_get_fd(file.as_raw_fd()) };
+            if !acl.is_null() {
+                return Ok(Some(Self(acl)));
+            }
+            let err = io::Error::last_os_error();
+            match err.raw_os_error() {
+                Some(libc::ENOENT) => Ok(None),
+                _ => Err(err),
+            }
+        }
+
+        fn empty() -> io::Result<Self> {
+            let acl = unsafe { acl_init(0) };
+            if acl.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Self(acl))
+        }
+
+        fn write_to(&self, file: &fs::File) -> io::Result<()> {
+            if unsafe { acl_set_fd(file.as_raw_fd(), self.0) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for Acl {
+        fn drop(&mut self) {
+            unsafe { acl_free(self.0) };
+        }
+    }
+
+    /// Removes the ACL a new file inherited from its folder and returns it.
+    /// An inherited deny-delete entry would stop the save from renaming the
+    /// temp file, and a failed save from removing it.
+    pub(super) fn take_acl(file: &fs::File, path: &Path) -> Option<Acl> {
+        let inherited = Acl::read(file).ok().flatten()?;
+        if let Err(err) = Acl::empty().and_then(|empty| empty.write_to(file)) {
+            eprintln!("tern: could not clear the ACL of {}: {err}", path.display());
+        }
+        Some(inherited)
+    }
+
+    pub(super) fn set_acl(acl: Option<Acl>, file: &fs::File, target: &Path) {
+        if let Some(acl) = acl
+            && let Err(err) = acl.write_to(file)
+        {
+            warn_not_kept("ACL", target, &err);
+        }
+    }
+
+    /// Copies the creation date and the extended attributes (Finder tags
+    /// among them), and returns the original's ACL. Not `COPYFILE_METADATA`:
+    /// it also copies the old mtime. Not `COPYFILE_ACL`: it drops the entries
+    /// the original inherited from its folder.
     pub(super) fn copy_attributes(
         meta: &fs::Metadata,
         file: &fs::File,
         target: &Path,
-    ) -> Option<fs::File> {
-        let flags = meta.st_flags() & KEPT_FLAGS;
-        if flags != 0 && unsafe { libc::fchflags(file.as_raw_fd(), flags) } != 0 {
-            warn_not_kept("flags", target, &io::Error::last_os_error());
-        }
+    ) -> Option<Acl> {
         if let Ok(created) = meta.created()
             && let Err(err) = file.set_times(fs::FileTimes::new().set_created(created))
         {
@@ -791,42 +867,36 @@ mod macos {
         let source = fs::File::open(target)
             .inspect_err(|err| warn_not_kept("extended attributes and ACL", target, err))
             .ok()?;
-        copy(
-            &source,
-            file,
-            libc::COPYFILE_XATTR,
-            "extended attributes",
-            target,
-        );
-        Some(source)
-    }
-
-    /// Runs after the rename, because a deny-delete entry on the temp file
-    /// would stop a failed save from removing it.
-    pub(super) fn copy_acl(source: Option<fs::File>, file: &fs::File, target: &Path) {
-        if let Some(source) = source {
-            copy(&source, file, libc::COPYFILE_ACL, "ACL", target);
-        }
-    }
-
-    fn copy(
-        source: &fs::File,
-        file: &fs::File,
-        flags: libc::copyfile_flags_t,
-        what: &str,
-        target: &Path,
-    ) {
         let rc = unsafe {
             libc::fcopyfile(
                 source.as_raw_fd(),
                 file.as_raw_fd(),
                 std::ptr::null_mut(),
-                flags,
+                libc::COPYFILE_XATTR,
             )
         };
         if rc != 0 {
-            warn_not_kept(what, target, &io::Error::last_os_error());
+            warn_not_kept("extended attributes", target, &io::Error::last_os_error());
         }
+        Acl::read(&source)
+            .inspect_err(|err| warn_not_kept("ACL", target, err))
+            .ok()
+            .flatten()
+    }
+
+    /// Runs after the rename. exFAT and FAT32 drop the hidden flag on rename,
+    /// and a deny-delete entry in the ACL would block the rename.
+    pub(super) fn copy_flags_and_acl(
+        meta: &fs::Metadata,
+        acl: Option<Acl>,
+        file: &fs::File,
+        target: &Path,
+    ) {
+        let flags = meta.st_flags() & KEPT_FLAGS;
+        if flags != 0 && unsafe { libc::fchflags(file.as_raw_fd(), flags) } != 0 {
+            warn_not_kept("flags", target, &io::Error::last_os_error());
+        }
+        set_acl(acl, file, target);
     }
 }
 
