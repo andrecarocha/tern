@@ -16,6 +16,7 @@ use gpui::{
     PathPromptOptions, PromptLevel, SystemMenuType, TitlebarOptions, WindowBounds, WindowHandle,
     WindowId, WindowOptions, actions, point, prelude::*, px, size,
 };
+use tern_core::recovery::canonical;
 use tern_core::{CopyReason, Document, Recovered, RecoveryScan, RecoverySlot, RecoveryStore};
 
 use crate::editor::*;
@@ -261,13 +262,13 @@ fn workspaces(cx: &App) -> impl Iterator<Item = WindowHandle<Workspace>> {
 }
 
 fn window_for_path(path: &Path, cx: &App) -> Option<WindowHandle<Workspace>> {
-    let target = path.canonicalize().ok()?;
+    let target = canonical(path);
     workspaces(cx).find(|handle| {
         handle
             .read(cx)
             .ok()
             .and_then(|workspace| workspace.editor().read(cx).document().path())
-            .is_some_and(|open| open.canonicalize().ok().as_ref() == Some(&target))
+            .is_some_and(|open| canonical(open) == target)
     })
 }
 
@@ -999,6 +1000,39 @@ mod tests {
     }
 
     #[gpui::test]
+    fn opening_a_missing_file_a_recovered_window_is_bound_to_shows_that_window(
+        cx: &mut TestAppContext,
+    ) {
+        let (dir, files) = scratch("restore-missing", &["a.md"]);
+        let recovery = dir.join("recovery");
+        let mut document = Document::open(&files[0]).unwrap();
+        document.insert("typed");
+        // The file was deleted while Tern ran, then Tern crashed.
+        std::fs::remove_file(&files[0]).unwrap();
+        let draft = RecoveryStore::new(&recovery)
+            .slot()
+            .capture(&document)
+            .unwrap();
+        assert!(draft.write().unwrap());
+        std::fs::create_dir(dir.join("sub")).unwrap();
+        let other_spelling = dir.join("sub/../a.md");
+
+        cx.update(|cx| launch(Some(recovery.clone()), vec![files[0].clone()], cx));
+        cx.run_until_parked();
+        cx.update(|cx| open_paths(vec![other_spelling], cx));
+        cx.run_until_parked();
+        let (message, _) = cx.pending_prompt().expect("a recovery alert");
+        assert_eq!(message, "Tern recovered unsaved changes to “a.md”.");
+        cx.simulate_prompt_answer("Ok");
+        assert_eq!(
+            shown(cx),
+            [(Some(files[0].clone()), "typed".to_owned(), true)]
+        );
+        assert!(!files[0].exists(), "opening it created the file");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[gpui::test]
     fn a_recovered_copy_restores_as_a_copy_again_and_the_alert_says_why(cx: &mut TestAppContext) {
         let (dir, files) = scratch("restore-copy-again", &["a.md"]);
         std::fs::write(&files[0], "disk a").unwrap();
@@ -1105,10 +1139,24 @@ mod tests {
         assert_eq!(shown(cx), [(None, String::new(), false)]);
         assert_eq!(snapshots(&recovery), ["draft"]);
 
+        // Autosave stays on for windows opened after the failed listing.
+        let untitled = cx.update(|cx| workspaces(cx).next()).unwrap();
+        type_text(untitled, "typed", cx);
+        cx.executor().advance_clock(Duration::from_secs(2));
+        // Tern crashes: its windows and its hold on the folder go, unsaved.
+        cx.update(|cx| {
+            for window in cx.windows() {
+                window
+                    .update(cx, |_, window, _| window.remove_window())
+                    .unwrap();
+            }
+            cx.remove_global::<Recovery>();
+        });
+        cx.run_until_parked();
         cx.update(|cx| launch(Some(recovery.clone()), Vec::new(), cx));
         cx.run_until_parked();
         let (message, _) = cx.pending_prompt().expect("a recovery alert");
-        assert_eq!(message, "Tern recovered unsaved changes to “Untitled”.");
+        assert_eq!(message, "Tern recovered unsaved changes to 2 documents.");
         cx.simulate_prompt_answer("Ok");
         std::fs::remove_dir_all(dir).ok();
     }

@@ -44,15 +44,15 @@ impl RecoveryStore {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |since| since.as_nanos());
+        let id = session_id(
+            nanos,
+            std::process::id(),
+            SESSIONS.fetch_add(1, Ordering::Relaxed),
+        );
         Self {
             session: Arc::new(Session {
                 dir: dir.into(),
-                // The clock alone repeats: macOS gives microseconds.
-                id: format!(
-                    "{nanos:x}-{:x}-{:x}",
-                    std::process::id(),
-                    SESSIONS.fetch_add(1, Ordering::Relaxed)
-                ),
+                id,
                 lock: Mutex::new(None),
                 generation: AtomicU64::new(0),
                 restored: AtomicU64::new(0),
@@ -522,9 +522,25 @@ fn try_lock(_: &File, _: Lock) -> io::Result<bool> {
     Ok(true)
 }
 
-/// `path` with symlinks resolved, or as given if it can't be (a missing file).
-fn canonical(path: &Path) -> PathBuf {
-    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+/// The clock tells apart launches that reuse a process id, which macOS
+/// recycles. The process id and the per-process count break ties, since the
+/// clock alone repeats (macOS gives microseconds).
+fn session_id(nanos: u128, pid: u32, count: u64) -> String {
+    format!("{nanos:x}-{pid:x}-{count:x}")
+}
+
+/// `path` with symlinks resolved, so two spellings of one file compare equal.
+/// A missing file resolves through its folder, since a recovered window can
+/// be bound to a file that was deleted.
+pub fn canonical(path: &Path) -> PathBuf {
+    if let Ok(resolved) = path.canonicalize() {
+        return resolved;
+    }
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    match (path.parent().map(Path::canonicalize), path.file_name()) {
+        (Some(Ok(folder)), Some(name)) => folder.join(name),
+        _ => path,
+    }
 }
 
 /// Create `dir` and any missing parent, readable only by the user.
@@ -1586,6 +1602,46 @@ mod tests {
         fs::remove_dir_all(dir).ok();
     }
 
+    #[test]
+    fn only_the_newest_snapshot_of_a_missing_file_binds_to_it_however_it_was_spelled() {
+        let dir = folder("same-missing-file");
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        let file = dir.join("doc.md");
+        let recovery = dir.join("recovery");
+
+        // Two Terns had doc.md open, one through sub/.., when it was deleted.
+        // Both crashed with unsaved changes.
+        let now = SystemTime::now();
+        for (path, edit, age) in [
+            (dir.join("sub/../doc.md"), "older", 60),
+            (file.clone(), "newer", 30),
+        ] {
+            fs::write(&file, "").unwrap();
+            let mut document = Document::open(&path).unwrap();
+            document.insert(edit);
+            fs::remove_file(&file).unwrap();
+            let slot = RecoveryStore::new(&recovery).slot();
+            assert!(slot.capture(&document).unwrap().write().unwrap());
+            File::options()
+                .write(true)
+                .open(slot.file())
+                .unwrap()
+                .set_modified(now - std::time::Duration::from_secs(age))
+                .unwrap();
+        }
+
+        let scan = RecoveryStore::new(&recovery).recover().unwrap();
+        assert_eq!(
+            shown(&scan),
+            [
+                (None, "older".to_owned(), Some(CopyReason::NewerSnapshot)),
+                (Some(file.as_path()), "newer".to_owned(), None),
+            ]
+        );
+        assert!(!file.exists());
+        fs::remove_dir_all(dir).ok();
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_file_system_that_cannot_lock_lets_every_tern_go_ahead() {
@@ -2301,6 +2357,11 @@ mod tests {
             "{} names process {pid}, so Terns started at once in other processes don't share it",
             store.session.id
         );
+    }
+
+    #[test]
+    fn launches_that_reuse_a_process_id_never_share_a_session() {
+        assert_ne!(session_id(1_000, 42, 0), session_id(2_000, 42, 0));
     }
 
     #[test]
