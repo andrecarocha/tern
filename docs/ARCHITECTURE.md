@@ -168,9 +168,9 @@ table cache key.
   snapshot again, edited since or not. A write that has nothing new to save
   checks too, so the quit flush puts every snapshot back even when no window
   was edited after the folder went. A session that never wrote makes no
-  folder. A snapshot that launch can't read, lock or move is logged and left
-  for a later launch, and the others still open. The launch alert says how
-  many were left. The folder is 0700 and its files 0600.
+  folder. A snapshot that launch can't read, lock or move, or whose session's
+  lock file can't be opened, is logged and left for a later launch, and the
+  others still open. The launch alert says how many were left. The folder is 0700 and its files 0600.
 
 ## Threading
 
