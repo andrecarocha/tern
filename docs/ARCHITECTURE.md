@@ -10,6 +10,7 @@ those goals.
 ┌─────────────────────────────── tern (app) ───────────────────────────────┐
 │ main.rs       app startup, menus, keybindings, opening windows           │
 │ workspace.rs  one window: titlebar, outline sidebar, status bar, saving  │
+│ find_bar.rs   find bar: query field (with IME), count, step buttons      │
 │ editor.rs     Editor view + EditorElement (layout, paint, input, IME)    │
 │               and the Formatted live preview (hidden markup, tables)     │
 │ theme.rs      colors and typography, following system light/dark        │
@@ -23,6 +24,7 @@ those goals.
 │               one parse (pulldown-cmark); word stats                     │
 │ table.rs      GFM tables as rows of styled cells                         │
 │ live.rs       Formatted-mode policy: per-line hidden markup, table rows  │
+│ search.rs     case-insensitive find over the rope, next/previous match   │
 └──────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -81,8 +83,11 @@ explicitly ends the current step.
      removed elsewhere still re-measures the table. A wrap-width change keeps the
      natural widths and only refits them to the text column.
 2. **Paint.** Draw block decorations (code-block bands, quote bars), then the
-   selection rectangles, then the text, then the caret. Register the element
-   as the window's input handler so IME composition works.
+   selection rectangles and find highlights, then the text, then the caret.
+   Register the element as the window's input handler so IME composition
+   works. Find highlights are placed only for matches on the wrapped rows in
+   view, in one walk over each line's glyphs. Painting the text walks them
+   too, so thousands of matches on a long line add little to a frame.
 
 GPUI keeps a frame-to-frame cache of shaped lines, so a line whose text and
 style haven't changed is not reshaped.
@@ -95,7 +100,8 @@ reflowed layout again.
 
 `tests/live_bench.rs` (ignored, run in release) times `analyze` against a
 frozen copy of the initial commit's `highlight`, the lazy line plans, and the
-table cache key.
+table cache key. `find_highlights_bench` in `editor.rs` (ignored, run in
+release) times find highlights on a 200 KB line.
 
 ### Known performance limits (and the plan)
 
@@ -138,10 +144,22 @@ table cache key.
 
 ## Threading
 
-Everything runs on the main thread except the word count of documents of
-256 KB or more. Counting words costs about as much as the parse, so for those
-the workspace counts a rope snapshot on GPUI's background executor: right away
-when the file opens, then each time typing pauses for 150 ms. At most one
-count runs at a time, and the status bar shows a result whenever it is newer
-than the one on screen. The parse is a pure function of the text, so it can
-move to the background executor too once large files make it worthwhile.
+Find runs its search on GPUI's background executor, on a clone of the rope
+(cheap, because ropes share their chunks). While a search runs, the last
+results keep drawing the highlights and the count, so neither flickers as the
+query or the document changes. A search that lands after an edit, before the
+next frame starts a new one, is kept for drawing in the same way. A find step
+only uses results for the current query and document version, and is dropped
+if the user edits, moves the selection or changes focus before they land. A
+newer search drops the older one's task; a scan already running finishes on
+its thread and its result is discarded.
+
+The word count of documents of 256 KB or more also runs on the background
+executor. Counting words costs about as much as the parse, so for those the
+workspace counts a rope snapshot right away when the file opens, then each
+time typing pauses for 150 ms. At most one count runs at a time, and the
+status bar shows a result whenever it is newer than the one on screen.
+
+Everything else runs on the main thread, including the one parse per edit.
+The parse is a pure function of the text, so it can move to the background
+executor too once large files make it worthwhile.

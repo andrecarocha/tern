@@ -10,8 +10,9 @@ pub mod document;
 pub mod history;
 pub mod live;
 pub mod markdown;
+pub mod search;
 pub mod table;
 
 pub use buffer::Buffer;
-pub use document::{Document, Selection};
+pub use document::{Document, SaveError, Selection};
 pub use history::EditKind;
