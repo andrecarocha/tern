@@ -1319,6 +1319,24 @@ mod tests {
     }
 
     #[test]
+    fn outline_title_after_front_matter_folds_breaks_and_break_entities() {
+        let text = "---\ntitle: x\n---\n\nFoo&#10;x\nbar  \nbaz\n===\n";
+        let items = outline(text);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].title, "Foo x bar baz");
+        assert_eq!(items[0].offset, text.find("Foo").unwrap());
+    }
+
+    #[test]
+    fn caret_in_front_matter_has_no_current_heading() {
+        let items = outline(FRONT);
+        assert_eq!(heading_at(&items, FRONT.find("Hello").unwrap()), None);
+        assert_eq!(heading_at(&items, FRONT.find("---\n\n").unwrap()), None);
+        assert_eq!(heading_at(&items, FRONT.find("# Real").unwrap()), Some(0));
+        assert_eq!(heading_at(&items, FRONT.len()), Some(0));
+    }
+
+    #[test]
     fn heading_at_finds_the_section_holding_the_offset() {
         let text = "intro\n\n# One\n\nbody\n\n## Two\n\nend\n";
         let items = outline(text);
