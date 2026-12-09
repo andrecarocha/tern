@@ -13,5 +13,5 @@ pub mod markdown;
 pub mod table;
 
 pub use buffer::Buffer;
-pub use document::{Document, Selection};
+pub use document::{Document, SaveError, Selection};
 pub use history::EditKind;

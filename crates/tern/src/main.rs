@@ -664,6 +664,30 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn quit_stops_when_overwriting_an_outside_change_is_cancelled(cx: &mut TestAppContext) {
+        let (dir, files) = scratch("quit-changed-on-disk", &["a.md"]);
+        let a = open(&files[0], cx);
+        std::fs::write(&files[0], "from another app").unwrap();
+        type_text(a, "x", cx);
+        let (task, quit) = start_quit(cx);
+
+        answer("a.md", "Save", cx);
+        answer(
+            "“a.md” has been changed by another application.",
+            "Cancel",
+            cx,
+        );
+        assert!(!quit.get(), "quit ran although the save was cancelled");
+        assert!(!cx.has_pending_prompt());
+        assert!(!task.await);
+        assert_eq!(
+            std::fs::read_to_string(&files[0]).unwrap(),
+            "from another app"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[gpui::test]
     async fn quit_asks_about_windows_opened_during_the_quit(cx: &mut TestAppContext) {
         let (dir, files) = scratch("quit-new-window", &["a.md", "b.md"]);
         let a = open(&files[0], cx);

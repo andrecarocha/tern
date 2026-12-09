@@ -32,8 +32,9 @@ There's no web view or Electron.
 - **Native feel.** Transparent titlebar, the system font, light and dark modes
   that follow the system, IME and emoji-picker support, and Mac keybindings
   (⌥ word motion, ⌘ line motion, Emacs-style ⌃A/⌃E).
-- **Safe saves.** Files are written atomically, and Tern asks before discarding
-  unsaved changes when you close a window or quit.
+- **Safe saves.** Files are written atomically. Tern asks before discarding
+  unsaved changes when you close a window or quit, and before overwriting a
+  file that another app changed.
 
 ## Building
 
