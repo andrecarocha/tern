@@ -17,8 +17,12 @@
 //!   or a hard break, an autolink's `<` and `>`, a reference link's brackets
 //!   and label, and a link reference definition.
 //!
-//! Documents that open with front matter are skipped and counted: HEAD
-//! had no front matter, so the whole document parses differently.
+//! HEAD had no front matter, so a document that opens with it is not
+//! compared with HEAD. Instead its front matter must be fence lines of
+//! syntax around `meta`, and everything after it must be styled and
+//! structured exactly as the same text alone, shifted by the front matter's
+//! length. Every generated document is also checked that way with front
+//! matter put in front of it.
 //!
 //! The outline and word count must equal HEAD's with two deliberate
 //! differences: both read only the text after any front matter, and a line
@@ -30,7 +34,7 @@
 use std::ops::Range;
 
 use pulldown_cmark::{CodeBlockKind, Event, LinkType, Parser, Tag};
-use tern_core::markdown::{Style, analyze, front_matter, stats};
+use tern_core::markdown::{OutlineItem, Style, analyze, front_matter, stats};
 
 #[allow(dead_code)]
 #[path = "head/markdown.rs"]
@@ -402,6 +406,50 @@ fn analyze_headings_and_stats_equal_head() {
     assert!(assert_outline_and_words_equal_head(&large).0 > 5000);
 }
 
+/// Asserts that `text`'s front matter, `front`, is fence lines of syntax
+/// around `meta`, and that the rest of `text` reads as it would alone.
+fn assert_front_matter_then_body_alone(text: &str, front: Range<usize>) {
+    let (spans, structure) = analyze(text);
+    let styles = bytes_styles(text.len(), spans.iter().map(|s| (s.range.clone(), s.style)));
+    let open_end = text.find('\n').unwrap() + 1;
+    let close = text[..front.end].rfind('\n').unwrap() + 1;
+    for (at, style) in styles[..front.end].iter().enumerate() {
+        let fence = at < open_end || at >= close;
+        let expected = Style {
+            code_block: true,
+            syntax: fence,
+            meta: !fence,
+            ..Style::default()
+        };
+        assert_eq!(*style, expected, "byte {at} of {text:?}");
+    }
+
+    let body = front.end;
+    let (alone_spans, alone) = analyze(&text[body..]);
+    let alone_styles = bytes_styles(
+        text.len() - body,
+        alone_spans.iter().map(|s| (s.range.clone(), s.style)),
+    );
+    assert_eq!(styles[body..], alone_styles[..], "{text:?}");
+    let shift = |offsets: &[usize]| offsets.iter().map(|o| o + body).collect::<Vec<_>>();
+    assert_eq!(structure.rules, shift(&alone.rules), "{text:?}");
+    let mut collapsed = vec![0, close];
+    collapsed.extend(shift(&alone.collapsed));
+    assert_eq!(structure.collapsed, collapsed, "{text:?}");
+    let mut blocks = vec![front];
+    blocks.extend(alone.blocks.iter().map(|b| b.start + body..b.end + body));
+    assert_eq!(structure.blocks, blocks, "{text:?}");
+    let headings: Vec<_> = alone
+        .headings
+        .into_iter()
+        .map(|h| OutlineItem {
+            offset: h.offset + body,
+            ..h
+        })
+        .collect();
+    assert_eq!(structure.headings, headings, "{text:?}");
+}
+
 #[test]
 fn analyze_spans_differ_from_head_only_where_intended() {
     let (mut docs, mut changed_docs, mut front) = (0, 0, 0);
@@ -410,8 +458,11 @@ fn analyze_spans_differ_from_head_only_where_intended() {
     let mut examples = Vec::new();
     for text in documents(FRAGMENTS.to_vec()) {
         docs += 1;
-        if front_matter(&text).is_some() {
+        let fronted = format!("---\ntitle: x\n---\n{text}");
+        assert_front_matter_then_body_alone(&fronted, front_matter(&fronted).unwrap());
+        if let Some(range) = front_matter(&text) {
             front += 1;
+            assert_front_matter_then_body_alone(&text, range);
             continue;
         }
         let new = analyze(&text).0;
@@ -520,7 +571,7 @@ fn analyze_spans_differ_from_head_only_where_intended() {
          `>` {}/{}, `>` continuing a code span or inline HTML {}/0, \
          fenced-block last line {}/{}, heading {}/{}; tab-indented item markers {} now marked; \
          now syntax: escape and hard-break backslashes {}, autolink brackets {}, reference \
-         link brackets and labels {}, reference definitions {}; {} skipped for front matter; \
+         link brackets and labels {}, reference definitions {}; {} open with front matter; \
          {} unexpected",
         c.quote_on,
         c.quote_off,

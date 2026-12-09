@@ -1234,6 +1234,15 @@ mod tests {
     }
 
     #[test]
+    fn front_matter_stays_meta_beside_a_reference_definition() {
+        let text = "---\ntitle: Hello\n---\n\nSee [docs][d].\n\n[d]: https://x.y\n";
+        let spans = highlight(text);
+        let yaml = style_at(&spans, 4);
+        assert!(yaml.meta && !yaml.syntax);
+        assert!(style_at(&spans, 38).syntax);
+    }
+
+    #[test]
     fn front_matter_is_not_counted_as_words() {
         assert_eq!(stats(FRONT).words, 4);
         assert_eq!(stats("---\ntitle: Hello\n---").words, 0);
