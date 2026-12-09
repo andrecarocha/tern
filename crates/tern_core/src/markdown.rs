@@ -1316,6 +1316,8 @@ mod tests {
         let items = outline("# a&#10;b&#13;c\n\n## d&#x2028;e\n");
         assert_eq!(items[0].title, "a b c");
         assert_eq!(items[1].title, "d e");
+        let items = outline("# f&#11;g&#12;h&#x85;i&#x2029;j\n");
+        assert_eq!(items[0].title, "f g h i j");
     }
 
     #[test]
