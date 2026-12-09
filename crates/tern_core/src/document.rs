@@ -9,7 +9,7 @@ use std::io::{self, Write as _};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 use crate::Buffer;
 use crate::history::{Edit, EditKind, History};
@@ -43,12 +43,57 @@ impl Selection {
     }
 }
 
+/// The file as this document last read or wrote it. A different stamp at
+/// save time means another app wrote the file in between.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DiskStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+impl DiskStamp {
+    fn of(meta: &fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt as _;
+        Self {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            #[cfg(unix)]
+            dev: meta.dev(),
+            #[cfg(unix)]
+            ino: meta.ino(),
+        }
+    }
+
+    fn read(path: &Path) -> io::Result<Self> {
+        fs::metadata(path).map(|meta| Self::of(&meta))
+    }
+}
+
+#[derive(Debug)]
+pub enum SaveError {
+    /// Another app changed the file since this document opened or saved it.
+    ChangedOnDisk,
+    Io(io::Error),
+}
+
+impl From<io::Error> for SaveError {
+    fn from(err: io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
 #[derive(Default, Debug)]
 pub struct Document {
     buffer: Buffer,
     selection: Selection,
     history: History,
     path: Option<PathBuf>,
+    disk: Option<DiskStamp>,
     /// Incremented on every content change; lets views cache derived data.
     version: u64,
     saved_version: u64,
@@ -68,9 +113,13 @@ impl Document {
 
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
         let path = path.as_ref();
+        // Stamp before reading, so a write in between reads as a conflict
+        // at save time instead of slipping through.
+        let disk = DiskStamp::read(path).ok();
         let text = fs::read_to_string(path)?;
         Ok(Self {
             path: Some(path.to_path_buf()),
+            disk,
             ..Self::from_text(&text)
         })
     }
@@ -79,28 +128,42 @@ impl Document {
     /// names: symlinks are followed, hard links stay shared, and the file
     /// keeps its permissions and group. On macOS it also keeps its extended
     /// attributes, hidden and nodump flags, creation date, and on local
-    /// volumes its ACL.
-    pub fn save(&mut self) -> io::Result<()> {
-        let path = self
-            .path
-            .clone()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "document has no path"))?;
-        write_file(&path, &self.buffer, Existing::Keep)?;
+    /// volumes its ACL. Refuses when another app changed the file since it
+    /// was opened or last saved; [`Self::save_force`] overwrites.
+    pub fn save(&mut self) -> Result<(), SaveError> {
+        let path = self.require_path()?;
+        write_file(&path, &self.buffer, Existing::Keep, &mut self.disk, true)?;
         self.saved_version = self.version;
         Ok(())
+    }
+
+    /// `save` without the outside-change check.
+    pub fn save_force(&mut self) -> io::Result<()> {
+        let path = self.require_path()?;
+        write_unchecked(&path, &self.buffer, Existing::Keep, &mut self.disk)?;
+        self.saved_version = self.version;
+        Ok(())
+    }
+
+    fn require_path(&self) -> io::Result<PathBuf> {
+        self.path
+            .clone()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "document has no path"))
     }
 
     /// Like `save`, except that a different file already at `path` is
     /// replaced by a new file, as Save As does in other Mac apps: its hard
     /// links keep the old text, and none of its metadata carries over. The
-    /// document moves to `path` only once the write succeeds.
+    /// document moves to `path` only once the write succeeds. There is no
+    /// outside-change check, because the save panel already asked before
+    /// replacing a file there.
     pub fn save_as(&mut self, path: impl Into<PathBuf>) -> io::Result<()> {
         let path = path.into();
         let existing = match &self.path {
             Some(current) if same_file(current, &path) => Existing::Keep,
             _ => Existing::Replace,
         };
-        write_file(&path, &self.buffer, existing)?;
+        write_unchecked(&path, &self.buffer, existing, &mut self.disk)?;
         self.path = Some(path);
         self.saved_version = self.version;
         Ok(())
@@ -623,14 +686,28 @@ fn same_inode(_: &Path, _: &Path) -> bool {
 /// new text. A rename would detach a file with other hard links, so that file
 /// is overwritten in place after a complete copy of the new text is written
 /// beside it. If the overwrite fails, the copy stays and the error names it.
-fn write_file(path: &Path, buffer: &Buffer, existing: Existing) -> io::Result<()> {
+///
+/// With `check`, the write stops with [`SaveError::ChangedOnDisk`] when the
+/// file no longer matches `disk`, checked just before the file is replaced or
+/// overwritten. Each write to the file updates `disk` from the open handle,
+/// since a stat of the path could see another app's later write. The stamp is
+/// taken last because FAT32 and exFAT give an empty file a new inode number
+/// when it is renamed or its hidden flag is set.
+fn write_file(
+    path: &Path,
+    buffer: &Buffer,
+    existing: Existing,
+    disk: &mut Option<DiskStamp>,
+    check: bool,
+) -> Result<(), SaveError> {
+    let expected = disk.filter(|_| check);
     let target = resolve_symlinks(path)?;
     let original = match existing {
         Existing::Replace => None,
         Existing::Keep => match fs::metadata(&target) {
             Ok(meta) => Some(meta),
             Err(err) if err.kind() == io::ErrorKind::NotFound => None,
-            Err(err) => return Err(err),
+            Err(err) => return Err(err.into()),
         },
     };
     let mut temp = TempFile::create_beside(&target, original.is_some())?;
@@ -642,20 +719,45 @@ fn write_file(path: &Path, buffer: &Buffer, existing: Existing) -> io::Result<()
         temp.rename_to(&target)?;
         #[cfg(target_os = "macos")]
         macos::set_acl(inherited_acl, &temp.file, &target);
+        *disk = temp.file.metadata().ok().map(|meta| DiskStamp::of(&meta));
         return Ok(());
     };
     if has_other_hard_links(meta) {
         temp.file.sync_all()?;
-        return overwrite_in_place(&target, buffer, temp);
+        ensure_unchanged(&target, expected)?;
+        return Ok(overwrite_in_place(&target, buffer, temp, disk)?);
     }
     #[cfg(target_os = "macos")]
     let acl = macos::copy_attributes(meta, &temp.file, &target);
     // After the attributes, because a read-only mode blocks writing xattrs.
     copy_group_and_mode(meta, &temp.file, &target);
     temp.file.sync_all()?;
+    ensure_unchanged(&target, expected)?;
     temp.rename_to(&target)?;
     #[cfg(target_os = "macos")]
     macos::copy_flags_and_acl(meta, acl, &temp.file, &target);
+    *disk = temp.file.metadata().ok().map(|meta| DiskStamp::of(&meta));
+    Ok(())
+}
+
+/// `write_file` for saves that overwrite whatever is on disk.
+fn write_unchecked(
+    path: &Path,
+    buffer: &Buffer,
+    existing: Existing,
+    disk: &mut Option<DiskStamp>,
+) -> io::Result<()> {
+    write_file(path, buffer, existing, disk, false).map_err(|err| match err {
+        SaveError::Io(err) => err,
+        SaveError::ChangedOnDisk => unreachable!("nothing to compare without a stamp"),
+    })
+}
+
+/// A file that is gone counts as unchanged, so the save writes it again.
+fn ensure_unchanged(target: &Path, expected: Option<DiskStamp>) -> Result<(), SaveError> {
+    if expected.is_some_and(|then| DiskStamp::read(target).is_ok_and(|now| now != then)) {
+        return Err(SaveError::ChangedOnDisk);
+    }
     Ok(())
 }
 
@@ -680,7 +782,12 @@ fn resolve_symlinks(path: &Path) -> io::Result<PathBuf> {
     Err(io::Error::other("too many levels of symbolic links"))
 }
 
-fn overwrite_in_place(target: &Path, buffer: &Buffer, copy: TempFile) -> io::Result<()> {
+fn overwrite_in_place(
+    target: &Path,
+    buffer: &Buffer,
+    copy: TempFile,
+    disk: &mut Option<DiskStamp>,
+) -> io::Result<()> {
     let mut file = fs::OpenOptions::new().write(true).open(target)?;
     let result = (|| {
         #[cfg(test)]
@@ -693,6 +800,12 @@ fn overwrite_in_place(target: &Path, buffer: &Buffer, copy: TempFile) -> io::Res
         macos::mark_utf8(&file, target);
         file.sync_all()
     })();
+    // The inode stays the same, so only the new size and mtime tell this
+    // write apart from another app's. A failed write may have changed the
+    // file too, and the retry must not take that for another app's write.
+    if let Ok(meta) = file.metadata() {
+        *disk = Some(DiskStamp::of(&meta));
+    }
     match result {
         Ok(()) => Ok(()),
         Err(err) => {
@@ -1181,6 +1294,205 @@ mod tests {
         assert_eq!(d.selection(), Selection::cursor(7));
     }
 
+    /// A fresh directory holding `note.md` with `text`.
+    fn scratch(test: &str, text: &str) -> (ScratchDir, PathBuf) {
+        let dir = scratch_dir(test);
+        let path = dir.join("note.md");
+        fs::write(&path, text).unwrap();
+        (dir, path)
+    }
+
+    fn io_error(err: SaveError) -> io::Error {
+        match err {
+            SaveError::Io(err) => err,
+            SaveError::ChangedOnDisk => panic!("expected an I/O error, not a conflict"),
+        }
+    }
+
+    fn append(d: &mut Document, text: &str) {
+        d.move_doc_end(false);
+        d.insert(text);
+    }
+
+    #[test]
+    fn save_refuses_to_overwrite_a_file_changed_on_disk() {
+        let (dir, path) = scratch("changed-on-disk", "original\n");
+        let mut d = Document::open(&path).unwrap();
+        fs::write(&path, "original\nadded elsewhere\n").unwrap();
+        append(&mut d, "my edit\n");
+
+        assert!(matches!(d.save(), Err(SaveError::ChangedOnDisk)));
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "original\nadded elsewhere\n"
+        );
+        assert_eq!(fs::read_dir(&*dir).unwrap().count(), 1, "no temp file left");
+        assert!(d.is_dirty());
+
+        d.save_force().unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "original\nmy edit\n");
+        assert!(!d.is_dirty());
+        append(&mut d, "next\n");
+        d.save().unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "original\nmy edit\nnext\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_notices_a_same_size_file_swapped_in_by_rename() {
+        let (dir, path) = scratch("swapped-on-disk", "one\n");
+        let mut d = Document::open(&path).unwrap();
+        let opened = fs::metadata(&path).unwrap().modified().unwrap();
+        let other = dir.join("other.md");
+        fs::write(&other, "two\n").unwrap();
+        let file = fs::File::options().write(true).open(&other).unwrap();
+        file.set_modified(opened).unwrap();
+        drop(file);
+        fs::rename(&other, &path).unwrap();
+        append(&mut d, "mine\n");
+
+        assert!(matches!(d.save(), Err(SaveError::ChangedOnDisk)));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "two\n");
+    }
+
+    #[test]
+    fn save_notices_a_same_size_write_in_place() {
+        let (_dir, path) = scratch("rewritten-in-place", "teh cat\n");
+        let mut d = Document::open(&path).unwrap();
+        let opened = fs::metadata(&path).unwrap().modified().unwrap();
+        let mut file = fs::File::options().write(true).open(&path).unwrap();
+        file.write_all(b"the").unwrap();
+        // A write one second later, without depending on the clock's resolution.
+        file.set_modified(opened + std::time::Duration::from_secs(1))
+            .unwrap();
+        drop(file);
+        append(&mut d, "mine\n");
+
+        assert!(matches!(d.save(), Err(SaveError::ChangedOnDisk)));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "the cat\n");
+    }
+
+    #[test]
+    fn saving_twice_without_outside_changes_succeeds() {
+        let (_dir, path) = scratch("save-twice", "a\n");
+        let mut d = Document::open(&path).unwrap();
+        append(&mut d, "b\n");
+        d.save().unwrap();
+        append(&mut d, "c\n");
+        d.save().unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "a\nb\nc\n");
+    }
+
+    #[test]
+    fn save_as_replaces_an_existing_file_then_saves_normally() {
+        let (dir, path) = scratch("save-as-existing", "old\n");
+        let other = dir.join("other.md");
+        fs::write(&other, "someone else's file\n").unwrap();
+        let mut d = Document::open(&path).unwrap();
+        d.save_as(&other).unwrap();
+        append(&mut d, "more\n");
+        d.save().unwrap();
+        assert_eq!(fs::read_to_string(&other).unwrap(), "old\nmore\n");
+    }
+
+    #[test]
+    fn save_as_to_a_new_file_then_saves_normally() {
+        let (dir, path) = scratch("save-as-new", "old\n");
+        let other = dir.join("other.md");
+        let mut d = Document::open(&path).unwrap();
+        d.save_as(&other).unwrap();
+        append(&mut d, "more\n");
+        d.save().unwrap();
+        assert_eq!(fs::read_to_string(&other).unwrap(), "old\nmore\n");
+    }
+
+    #[test]
+    fn save_notices_an_outside_change_after_save_as_to_a_new_file() {
+        let (dir, path) = scratch("save-as-new-changed", "old\n");
+        let other = dir.join("other.md");
+        let mut d = Document::open(&path).unwrap();
+        d.save_as(&other).unwrap();
+        fs::write(&other, "old\nadded elsewhere\n").unwrap();
+        append(&mut d, "more\n");
+
+        assert!(matches!(d.save(), Err(SaveError::ChangedOnDisk)));
+        assert_eq!(
+            fs::read_to_string(&other).unwrap(),
+            "old\nadded elsewhere\n"
+        );
+    }
+
+    #[test]
+    fn save_notices_a_write_in_place_that_keeps_the_modified_time() {
+        let (_dir, path) = scratch("resized-in-place", "one\n");
+        let mut d = Document::open(&path).unwrap();
+        let opened = fs::metadata(&path).unwrap().modified().unwrap();
+        let mut file = fs::File::options().append(true).open(&path).unwrap();
+        file.write_all(b"two\n").unwrap();
+        file.set_modified(opened).unwrap();
+        drop(file);
+        append(&mut d, "mine\n");
+
+        assert!(matches!(d.save(), Err(SaveError::ChangedOnDisk)));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "one\ntwo\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_through_a_symlink_notices_an_outside_change_to_the_target() {
+        let (dir, target) = scratch("symlink-changed", "a\n");
+        let link = dir.join("link.md");
+        std::os::unix::fs::symlink("note.md", &link).unwrap();
+        let mut d = Document::open(&link).unwrap();
+        append(&mut d, "b\n");
+        d.save().unwrap();
+        fs::write(&target, "a\nb\nadded elsewhere\n").unwrap();
+        append(&mut d, "c\n");
+
+        assert!(matches!(d.save(), Err(SaveError::ChangedOnDisk)));
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            "a\nb\nadded elsewhere\n"
+        );
+        assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saving_a_hard_linked_file_twice_succeeds() {
+        let (dir, a) = scratch("hardlink-save-twice", "a\n");
+        let b = dir.join("b.md");
+        fs::hard_link(&a, &b).unwrap();
+        let mut d = Document::open(&a).unwrap();
+        append(&mut d, "b\n");
+        d.save().unwrap();
+        append(&mut d, "c\n");
+        d.save().unwrap();
+        assert_eq!(fs::read_to_string(&b).unwrap(), "a\nb\nc\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_notices_an_outside_change_made_through_another_hard_link() {
+        let (dir, a) = scratch("hardlink-changed", "a\n");
+        let b = dir.join("b.md");
+        fs::hard_link(&a, &b).unwrap();
+        let mut d = Document::open(&a).unwrap();
+        append(&mut d, "b\n");
+        d.save().unwrap();
+        fs::write(&b, "a\nb\nadded elsewhere\n").unwrap();
+        append(&mut d, "c\n");
+
+        assert!(matches!(d.save(), Err(SaveError::ChangedOnDisk)));
+        assert_eq!(fs::read_to_string(&a).unwrap(), "a\nb\nadded elsewhere\n");
+        assert_eq!(fs::read_dir(&*dir).unwrap().count(), 2, "no temp file left");
+        d.save_force().unwrap();
+        assert_eq!(fs::read_to_string(&b).unwrap(), "a\nb\nc\n");
+    }
+
     #[test]
     fn save_is_atomic_and_clears_dirty() {
         let dir = std::env::temp_dir().join(format!("tern-test-{}", std::process::id()));
@@ -1497,7 +1809,7 @@ mod tests {
         let mut d = open_append(&a, " edited");
 
         FAIL_IN_PLACE_AT.set(Some(InPlaceStage::AfterWrite));
-        let err = d.save().unwrap_err();
+        let err = io_error(d.save().unwrap_err());
 
         assert_eq!(err.kind(), io::ErrorKind::StorageFull);
         let copies: Vec<String> = dir_entries(&dir)
@@ -1546,7 +1858,7 @@ mod tests {
         let mut d = open_append(&a, " edited");
 
         FAIL_IN_PLACE_AT.set(Some(InPlaceStage::BeforeWrite));
-        let err = d.save().unwrap_err();
+        let err = io_error(d.save().unwrap_err());
 
         assert_eq!(err.kind(), io::ErrorKind::StorageFull);
         assert_eq!(fs::read_to_string(&a).unwrap(), "shared");
@@ -1724,7 +2036,7 @@ mod tests {
             let mut d = open_append(&path, " more");
             chmod(&["+a", &format!("everyone deny {denied}")], &path);
 
-            let saved = d.save();
+            let saved = d.save().map_err(io_error);
             let saved_as = d.save_as(&path);
             let entries = dir_entries(&dir);
             chmod(&["-N"], &path);
@@ -2117,34 +2429,38 @@ mod tests {
         assert_eq!(xattr(&untagged, encoding), None);
     }
 
-    /// An exFAT disk image mounted at the path it holds, detached on drop.
+    /// `hdiutil create` options for each file system the tests mount.
     #[cfg(target_os = "macos")]
-    struct ExfatVolume(PathBuf);
+    const EXFAT: &[&str] = &["-size", "16m", "-fs", "ExFAT"];
+    /// FAT32 needs a volume larger than 32 MB.
+    #[cfg(target_os = "macos")]
+    const FAT32: &[&str] = &["-size", "40m", "-fs", "MS-DOS FAT32"];
+
+    /// A disk image mounted at the path it holds, detached on drop.
+    #[cfg(target_os = "macos")]
+    struct DiskImage(PathBuf);
 
     #[cfg(target_os = "macos")]
-    impl ExfatVolume {
-        fn mount(dir: &Path) -> Result<Self, String> {
-            hdiutil(
-                &["create", "-size", "16m", "-fs", "ExFAT"],
-                &[&dir.join("exfat.dmg")],
-            )?;
+    impl DiskImage {
+        fn mount(dir: &Path, format: &[&str]) -> Result<Self, String> {
+            hdiutil(&[&["create"], format].concat(), &[&dir.join("disk.dmg")])?;
             Self::attach(dir)
         }
 
         /// Mounts the image `mount` created in `dir`.
         fn attach(dir: &Path) -> Result<Self, String> {
-            let mount_point = dir.join("exfat");
+            let mount_point = dir.join("volume");
             fs::create_dir_all(&mount_point).unwrap();
             hdiutil(
                 &["attach", "-nobrowse", "-mountpoint"],
-                &[&mount_point, &dir.join("exfat.dmg")],
+                &[&mount_point, &dir.join("disk.dmg")],
             )?;
             Ok(Self(mount_point))
         }
     }
 
     #[cfg(target_os = "macos")]
-    impl Drop for ExfatVolume {
+    impl Drop for DiskImage {
         fn drop(&mut self) {
             if hdiutil(&["detach"], &[&self.0]).is_ok() {
                 return;
@@ -2170,11 +2486,11 @@ mod tests {
         Err(format!("hdiutil {args:?} failed: {}", stderr.trim()))
     }
 
-    /// Mounts an exFAT image in `dir`, or returns None after printing why a
-    /// test skips when hdiutil cannot mount one outside CI.
+    /// Mounts an image of `format` in `dir`, or returns None after printing
+    /// why a test skips when hdiutil cannot mount one outside CI.
     #[cfg(target_os = "macos")]
-    fn exfat_or_skip(dir: &Path, test: &str) -> Option<ExfatVolume> {
-        match ExfatVolume::mount(dir) {
+    fn volume_or_skip(dir: &Path, format: &[&str], test: &str) -> Option<DiskImage> {
+        match DiskImage::mount(dir, format) {
             Ok(volume) => Some(volume),
             // libtest hides this message when the test passes, so CI fails instead.
             Err(err) if std::env::var_os("CI").is_none() => {
@@ -2189,7 +2505,8 @@ mod tests {
     #[test]
     fn save_keeps_the_hidden_flag_on_exfat() {
         let dir = scratch_dir("hidden-exfat");
-        let Some(volume) = exfat_or_skip(&dir, "save_keeps_the_hidden_flag_on_exfat") else {
+        let Some(volume) = volume_or_skip(&dir, EXFAT, "save_keeps_the_hidden_flag_on_exfat")
+        else {
             return;
         };
         assert_save_keeps_flags(&volume.0, libc::UF_HIDDEN);
@@ -2205,7 +2522,7 @@ mod tests {
         let (one, two) = (dir.join("one"), dir.join("two"));
         fs::create_dir(&one).unwrap();
         fs::create_dir(&two).unwrap();
-        let Some(volume) = exfat_or_skip(&one, TEST) else {
+        let Some(volume) = volume_or_skip(&one, EXFAT, TEST) else {
             return;
         };
         fs::write(volume.0.join("a.md"), "mine").unwrap();
@@ -2213,9 +2530,9 @@ mod tests {
         // An exFAT file's inode number follows where its data sits on the
         // disk, so a copy of the image holds a file with the same number as
         // long as neither is rewritten.
-        fs::copy(one.join("exfat.dmg"), two.join("exfat.dmg")).unwrap();
-        let first = ExfatVolume::attach(&one).unwrap();
-        let second = ExfatVolume::attach(&two).unwrap();
+        fs::copy(one.join("disk.dmg"), two.join("disk.dmg")).unwrap();
+        let first = DiskImage::attach(&one).unwrap();
+        let second = DiskImage::attach(&two).unwrap();
         let a = first.0.join("a.md");
         let target = second.0.join("a.md");
         let (meta_a, meta_target) = (fs::metadata(&a).unwrap(), fs::metadata(&target).unwrap());
@@ -2229,6 +2546,44 @@ mod tests {
         assert_eq!(fs::read_to_string(&target).unwrap(), "mine edited");
         let flags = fs::metadata(&target).unwrap().st_flags();
         assert_eq!(flags & libc::UF_HIDDEN, 0, "flags kept: {flags:#x}");
+    }
+
+    /// FAT32 and exFAT give an empty file a new inode number when it is
+    /// renamed, so a save of empty text must not read as an outside change.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn saving_again_after_saving_an_empty_file_on_fat_volumes_succeeds() {
+        const TEST: &str = "saving_again_after_saving_an_empty_file_on_fat_volumes_succeeds";
+        for (name, format) in [("fat32", FAT32), ("exfat", EXFAT)] {
+            let dir = scratch_dir(&format!("empty-{name}"));
+            let Some(volume) = volume_or_skip(&dir, format, TEST) else {
+                continue;
+            };
+            // These volumes report every dot-file as hidden.
+            for file in ["new.md", ".new.md"] {
+                let path = volume.0.join(file);
+                let save = |d: &mut Document, step: &str| {
+                    d.save()
+                        .unwrap_or_else(|err| panic!("{name} {file}, {step}: {err:?}"));
+                };
+
+                let mut d = Document::new();
+                d.save_as(&path).unwrap();
+                d.insert("typed\n");
+                save(&mut d, "save after save_as of an empty file");
+                d.select_all();
+                d.backspace();
+                save(&mut d, "save of empty text");
+                d.insert("again\n");
+                save(&mut d, "save after saving empty text");
+
+                assert_eq!(
+                    fs::read_to_string(&path).unwrap(),
+                    "again\n",
+                    "{name} {file}"
+                );
+            }
+        }
     }
 
     #[cfg(unix)]

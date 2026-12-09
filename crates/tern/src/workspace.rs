@@ -7,6 +7,7 @@ use gpui::{
     App, Context, Entity, FocusHandle, Focusable, PromptLevel, Subscription, Task, Window, div,
     prelude::*, px,
 };
+use tern_core::SaveError;
 use tern_core::markdown::{self, OutlineItem, Stats};
 
 use crate::editor::{Editor, EditorEvent, ViewMode};
@@ -37,6 +38,9 @@ pub struct Workspace {
     /// A save-changes prompt is showing; further close requests are refused
     /// instead of stacking a second sheet.
     close_prompt_open: bool,
+    /// The overwrite alert is showing; saves and close requests are refused
+    /// instead of stacking a second sheet.
+    overwrite_prompt_open: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -74,6 +78,7 @@ impl Workspace {
             stats: Stats::default(),
             analyzed_version: None,
             close_prompt_open: false,
+            overwrite_prompt_open: false,
             _subscriptions: subscriptions,
         };
         this.refresh(window, cx);
@@ -113,11 +118,18 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<bool> {
+        if self.overwrite_prompt_open {
+            return Task::ready(false);
+        }
         let doc = self.editor.read(cx).document();
         let existing = doc.path().map(|p| p.to_path_buf());
 
         if let (Some(_), false) = (&existing, force_prompt) {
-            let result = self.editor.update(cx, |e, _| e.document_mut().save());
+            let result = match self.editor.update(cx, |e, _| e.document_mut().save()) {
+                Err(SaveError::ChangedOnDisk) => return self.confirm_overwrite(window, cx),
+                Err(SaveError::Io(err)) => Err(err),
+                Ok(()) => Ok(()),
+            };
             self.report_save(result, window, cx);
             let saved = !self.editor.read(cx).document().is_dirty();
             return Task::ready(saved);
@@ -146,6 +158,39 @@ impl Workspace {
                 let ok = result.is_ok();
                 this.report_save(result, window, cx);
                 ok
+            })
+            .unwrap_or(false)
+        })
+    }
+
+    /// Ask before replacing a file that another app changed since it was
+    /// opened or saved. Resolves to `true` if saved.
+    fn confirm_overwrite(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Task<bool> {
+        let message = format!(
+            "“{}” has been changed by another application.",
+            self.editor.read(cx).document().title()
+        );
+        self.overwrite_prompt_open = true;
+        // Cancel first leaves no default button, so Return cannot destroy
+        // the other app's changes.
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &message,
+            Some("If you overwrite it, the other application’s changes will be lost."),
+            &["Cancel", "Overwrite"],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            let overwrite = matches!(answer.await, Ok(1));
+            this.update_in(cx, |this, window, cx| {
+                this.overwrite_prompt_open = false;
+                if !overwrite {
+                    return false;
+                }
+                let result = this.editor.update(cx, |e, _| e.document_mut().save_force());
+                let saved = result.is_ok();
+                this.report_save(result, window, cx);
+                saved
             })
             .unwrap_or(false)
         })
@@ -192,8 +237,8 @@ impl Workspace {
         doc.is_dirty().then(|| doc.version())
     }
 
-    /// Ask to save unsaved changes, unless a save-changes prompt is already
-    /// showing, which counts as Cancel.
+    /// Ask to save unsaved changes, unless a save-changes or overwrite prompt
+    /// is already showing, which counts as Cancel.
     pub fn confirm_close(
         &mut self,
         window: &mut Window,
@@ -203,7 +248,7 @@ impl Workspace {
         if !doc.is_dirty() {
             return Task::ready(CloseOutcome::NothingToLose);
         }
-        if self.close_prompt_open {
+        if self.close_prompt_open || self.overwrite_prompt_open {
             return Task::ready(CloseOutcome::Cancel);
         }
         let version = doc.version();
@@ -529,6 +574,124 @@ mod tests {
         cx.simulate_prompt_answer("Save");
         assert_eq!(outcome.await, CloseOutcome::NothingToLose);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "kept");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// `note.md` holding `text`, open in a window.
+    fn open_scratch(
+        test: &str,
+        text: &str,
+        cx: &mut TestAppContext,
+    ) -> (PathBuf, PathBuf, WindowHandle<Workspace>) {
+        let dir = std::env::temp_dir().join(format!("tern-ws-{test}-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("note.md");
+        std::fs::write(&path, text).unwrap();
+        let document = Document::open(&path).unwrap();
+        let handle = cx.add_window(|window, cx| Workspace::new(document, window, cx));
+        (dir, path, handle)
+    }
+
+    fn save(handle: WindowHandle<Workspace>, cx: &mut TestAppContext) -> Task<bool> {
+        let task = handle
+            .update(cx, |workspace, window, cx| {
+                workspace.save_document(false, window, cx)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        task
+    }
+
+    fn is_dirty(handle: WindowHandle<Workspace>, cx: &mut TestAppContext) -> bool {
+        handle
+            .read_with(cx, |workspace, cx| {
+                workspace.editor().read(cx).document().is_dirty()
+            })
+            .unwrap()
+    }
+
+    #[gpui::test]
+    async fn save_asks_before_overwriting_a_file_changed_on_disk(cx: &mut TestAppContext) {
+        let (dir, path, handle) = open_scratch("changed-on-disk", "original\n", cx);
+        std::fs::write(&path, "original\nfrom another app\n").unwrap();
+        type_text(handle, "mine ", cx);
+
+        let saved = save(handle, cx);
+        let (message, _) = cx.pending_prompt().expect("asks before overwriting");
+        assert_eq!(
+            message,
+            "“note.md” has been changed by another application."
+        );
+        cx.simulate_prompt_answer("Cancel");
+        assert!(!saved.await);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "original\nfrom another app\n"
+        );
+        assert!(is_dirty(handle, cx), "Cancel keeps the edit unsaved");
+
+        let saved = save(handle, cx);
+        cx.simulate_prompt_answer("Overwrite");
+        assert!(saved.await);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "mine original\n");
+        assert!(!is_dirty(handle, cx));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[gpui::test]
+    async fn close_stays_open_when_overwrite_is_cancelled(cx: &mut TestAppContext) {
+        let (dir, path, handle) = open_scratch("close-changed-on-disk", "original\n", cx);
+        std::fs::write(&path, "from another app\n").unwrap();
+        type_text(handle, "mine ", cx);
+
+        let outcome = confirm(handle, cx);
+        cx.simulate_prompt_answer("Save");
+        cx.run_until_parked();
+        let (message, _) = cx.pending_prompt().expect("asks before overwriting");
+        assert_eq!(
+            message,
+            "“note.md” has been changed by another application."
+        );
+        cx.simulate_prompt_answer("Cancel");
+        assert_eq!(outcome.await, CloseOutcome::Cancel);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "from another app\n"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[gpui::test]
+    async fn save_while_the_overwrite_alert_is_up_shows_no_second_alert(cx: &mut TestAppContext) {
+        let (dir, path, handle) = open_scratch("save-during-overwrite", "original\n", cx);
+        std::fs::write(&path, "from another app\n").unwrap();
+        type_text(handle, "mine ", cx);
+
+        let first = save(handle, cx);
+        let second = save(handle, cx);
+        cx.simulate_prompt_answer("Overwrite");
+        cx.run_until_parked();
+        assert!(!cx.has_pending_prompt(), "a second alert was queued");
+        assert!(first.await);
+        assert!(!second.await);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "mine original\n");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[gpui::test]
+    async fn close_while_the_overwrite_alert_is_up_is_refused(cx: &mut TestAppContext) {
+        let (dir, path, handle) = open_scratch("close-during-overwrite", "original\n", cx);
+        std::fs::write(&path, "from another app\n").unwrap();
+        type_text(handle, "mine ", cx);
+
+        let saved = save(handle, cx);
+        let close = confirm(handle, cx);
+        cx.simulate_prompt_answer("Overwrite");
+        cx.run_until_parked();
+        assert!(!cx.has_pending_prompt(), "a close prompt was queued");
+        assert!(saved.await);
+        assert_eq!(close.await, CloseOutcome::Cancel);
         std::fs::remove_dir_all(&dir).ok();
     }
 
