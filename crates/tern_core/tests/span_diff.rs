@@ -17,13 +17,27 @@
 //!   or a hard break, an autolink's `<` and `>`, a reference link's brackets
 //!   and label, and a link reference definition.
 //!
+//! HEAD had no front matter, so a document that opens with it is not
+//! compared with HEAD. Instead its front matter must be fence lines of
+//! syntax around `meta`, and everything after it must be styled and
+//! structured exactly as the same text alone, shifted by the front matter's
+//! length. Every generated document is also checked that way with front
+//! matter put in front of it.
+//!
+//! The outline and word count must equal HEAD's with deliberate
+//! differences: both read only the text after any front matter, a line
+//! break inside a heading adds a space to its title, and a line-break
+//! character decoded from an entity in a title becomes a space. The corpus
+//! has no such entity heading; `outline_titles_stay_on_one_line` in
+//! `markdown.rs` covers that rule.
+//!
 //! This test shares `analyze`'s reading of event ranges; `shown_oracle.rs`
 //! checks the Formatted view against pulldown's strings independently.
 
 use std::ops::Range;
 
 use pulldown_cmark::{CodeBlockKind, Event, LinkType, Parser, Tag};
-use tern_core::markdown::{Style, analyze};
+use tern_core::markdown::{Entity, OutlineItem, Style, analyze, front_matter, stats};
 
 #[allow(dead_code)]
 #[path = "head/markdown.rs"]
@@ -40,6 +54,7 @@ const FRAGMENTS: &[&str] = &[
     "[the reference manual]\n",
     "[the reference manual]: https://example.com\n",
     "[the reference manual][] and ![alt][the reference manual]\n",
+    "[][the reference manual] and ![][the reference manual]\n",
     "> [quoted]: /def 'title'\n",
     "Use \\*lit\\* 1\\. \\\\ AT&amp;T &copy; <https://x.y> <me@x.y> <a:b>\n",
     "Hard break\\\n",
@@ -93,6 +108,23 @@ const FRAGMENTS: &[&str] = &[
     "\n",
     "\n",
     "\n",
+];
+
+const HEADINGS: &[&str] = &[
+    "# Title with `code`, *em* and **strong**\n",
+    "## [link](https://x.y) &amp; ![img](a.png) <b>html</b> <https://x.y>\n",
+    "### Closing hashes ###\n",
+    "#\n",
+    "#### \\# escaped [^1] &copy; [the reference manual]\n",
+    "> # Quoted heading\n",
+    "- ## Heading in a list item\n",
+    "Two line\nsetext title\n===\n",
+    "###### Six\n",
+    "####### Seven is a paragraph\n",
+    "  ## Indented\n",
+    "#\tTab heading\n",
+    "Trailing spaces   \n---\n",
+    "# Emoji 👍🏽 and 中文 ~~del~~\n",
 ];
 
 fn bytes_styles(
@@ -233,8 +265,7 @@ struct Counts {
     heading_off: usize,
 }
 
-#[test]
-fn analyze_spans_differ_from_head_only_where_intended() {
+fn documents(fragments: Vec<&'static str>) -> impl Iterator<Item = String> {
     let mut seed: u64 = 0x5eed_1234_abcd_0001;
     let mut next = move || {
         seed ^= seed << 13;
@@ -242,16 +273,224 @@ fn analyze_spans_differ_from_head_only_where_intended() {
         seed ^= seed << 17;
         seed
     };
-    let (mut docs, mut changed_docs) = (0, 0);
+    (0..5000).map(move |_| {
+        let n = 2 + next() % 10;
+        (0..n)
+            .map(|_| fragments[(next() % fragments.len() as u64) as usize])
+            .collect()
+    })
+}
+
+const FIXTURE: &str = r#"# Live preview fixture
+
+Some **bold**, *italic*, `code`, ~~strike~~ and a [link](https://example.com).
+
+- bullet one
+- bullet **two**
+  - nested bullet
+1. first
+2. second
+
+- [ ] open task
+- [x] done task
+
+> A quoted line with *emphasis*
+> and a second line.
+
+---
+
+Setext heading
+--------------
+
+| Left | Center | Right |
+|:-----|:------:|------:|
+| a | **bold** | 1 |
+| longer cell text | `code` | 12345 |
+
+```rust
+fn main() {}
+```
+
+end
+"#;
+
+/// The line breaks pulldown reports inside each heading of `body`.
+fn heading_breaks(body: &str) -> Vec<usize> {
+    let mut breaks = Vec::new();
+    let mut open = false;
+    for event in Parser::new_ext(body, tern_options()) {
+        match event {
+            Event::Start(Tag::Heading { .. }) => {
+                open = true;
+                breaks.push(0);
+            }
+            Event::End(pulldown_cmark::TagEnd::Heading(_)) => open = false,
+            Event::SoftBreak | Event::HardBreak if open => *breaks.last_mut().unwrap() += 1,
+            _ => {}
+        }
+    }
+    breaks
+}
+
+/// Whether deleting exactly `spaces` spaces from `title` gives `head`.
+fn adds_spaces(title: &str, head: &str, spaces: usize) -> bool {
+    let mut head = head.chars().peekable();
+    let mut skipped = 0;
+    for c in title.chars() {
+        if head.peek() == Some(&c) {
+            head.next();
+        } else if c == ' ' {
+            skipped += 1;
+        } else {
+            return false;
+        }
+    }
+    head.next().is_none() && skipped == spaces
+}
+
+/// Checks the outline and word count against HEAD's, returning the number
+/// of headings and whether a line break added a space to a title.
+fn assert_outline_and_words_equal_head(text: &str) -> (usize, bool) {
+    let start = front_matter(text).map_or(0, |f| f.end);
+    let body = &text[start..];
+    let headings = analyze(text).1.headings;
+    let expected = head::outline(body);
+    let breaks = heading_breaks(body);
+    assert_eq!(headings.len(), expected.len(), "{text:?}");
+    assert_eq!(breaks.len(), expected.len(), "{text:?}");
+    for ((got, want), &spaces) in headings.iter().zip(&expected).zip(&breaks) {
+        assert_eq!(
+            (got.level, got.offset),
+            (want.level, start + want.offset),
+            "{text:?}"
+        );
+        assert!(
+            adds_spaces(&got.title, &want.title, spaces),
+            "{:?} from {:?} with {spaces} breaks in {text:?}",
+            got.title,
+            want.title
+        );
+    }
+    let (words, expected_words) = (stats(text), head::stats(body));
+    assert_eq!(words.words, expected_words.words, "{text:?}");
+    assert_eq!(words.reading_minutes(), expected_words.reading_minutes());
+    (expected.len(), breaks.iter().any(|&b| b > 0))
+}
+
+#[test]
+fn analyze_headings_and_stats_equal_head() {
+    let documents: Vec<String> = documents([FRAGMENTS, HEADINGS].concat()).collect();
+    let (mut with_headings, mut with_breaks, mut with_front) = (0, 0, 0);
+    for text in &documents {
+        let (headings, breaks) = assert_outline_and_words_equal_head(text);
+        with_headings += usize::from(headings > 0);
+        with_breaks += usize::from(breaks);
+        with_front += usize::from(front_matter(text).is_some_and(|f| f.end < text.len()));
+    }
+    assert!(
+        with_headings > 2500,
+        "{with_headings} documents have headings"
+    );
+    assert!(with_breaks > 100, "{with_breaks} titles span lines");
+    assert!(
+        with_front > 5,
+        "{with_front} documents open with front matter"
+    );
+    assert_eq!(assert_outline_and_words_equal_head(FIXTURE).0, 2);
+    let large: String = "---\ntitle: Large # not a heading\nwords: one two three\n---\n"
+        .chars()
+        .chain(HEADINGS.iter().cycle().take(10_000).flat_map(|heading| {
+            format!("{heading}\nSome *prose* with `code` and a [link](u).\n\n")
+                .chars()
+                .collect::<Vec<_>>()
+        }))
+        .collect();
+    assert!(large.len() > 500_000);
+    assert!(front_matter(&large).is_some());
+    assert!(assert_outline_and_words_equal_head(&large).0 > 5000);
+}
+
+/// Asserts that `text`'s front matter, `front`, is fence lines of syntax
+/// around `meta`, and that the rest of `text` reads as it would alone.
+fn assert_front_matter_then_body_alone(text: &str, front: Range<usize>) {
+    let (spans, structure) = analyze(text);
+    let styles = bytes_styles(text.len(), spans.iter().map(|s| (s.range.clone(), s.style)));
+    let open_end = text.find('\n').unwrap() + 1;
+    let close = text[..front.end].rfind('\n').unwrap() + 1;
+    for (at, style) in styles[..front.end].iter().enumerate() {
+        let fence = at < open_end || at >= close;
+        let expected = Style {
+            code_block: true,
+            syntax: fence,
+            meta: !fence,
+            ..Style::default()
+        };
+        assert_eq!(*style, expected, "byte {at} of {text:?}");
+    }
+
+    let body = front.end;
+    let (alone_spans, alone) = analyze(&text[body..]);
+    let alone_styles = bytes_styles(
+        text.len() - body,
+        alone_spans.iter().map(|s| (s.range.clone(), s.style)),
+    );
+    assert_eq!(styles[body..], alone_styles[..], "{text:?}");
+    let shift = |offsets: &[usize]| offsets.iter().map(|o| o + body).collect::<Vec<_>>();
+    assert_eq!(structure.rules, shift(&alone.rules), "{text:?}");
+    let mut collapsed = vec![0, close];
+    collapsed.extend(shift(&alone.collapsed));
+    assert_eq!(structure.collapsed, collapsed, "{text:?}");
+    let mut blocks = vec![front];
+    blocks.extend(alone.blocks.iter().map(|b| b.start + body..b.end + body));
+    assert_eq!(structure.blocks, blocks, "{text:?}");
+    let headings: Vec<_> = alone
+        .headings
+        .into_iter()
+        .map(|h| OutlineItem {
+            offset: h.offset + body,
+            ..h
+        })
+        .collect();
+    assert_eq!(structure.headings, headings, "{text:?}");
+    let shift_range = |r: &Range<usize>| r.start + body..r.end + body;
+    let tables: Vec<_> = alone
+        .tables
+        .into_iter()
+        .map(|mut table| {
+            table.range = shift_range(&table.range);
+            for cell in table.head.iter_mut().chain(table.rows.iter_mut().flatten()) {
+                cell.range = shift_range(&cell.range);
+            }
+            table
+        })
+        .collect();
+    assert_eq!(structure.tables, tables, "{text:?}");
+    let entities: Vec<_> = alone
+        .entities
+        .into_iter()
+        .map(|entity| Entity {
+            range: shift_range(&entity.range),
+            ..entity
+        })
+        .collect();
+    assert_eq!(structure.entities, entities, "{text:?}");
+}
+
+#[test]
+fn analyze_spans_differ_from_head_only_where_intended() {
+    let (mut docs, mut changed_docs, mut front) = (0, 0, 0);
     let mut counts = Counts::default();
     let mut unexpected = Vec::new();
     let mut examples = Vec::new();
-    for _ in 0..5000 {
-        let n = 2 + next() % 10;
-        let text: String = (0..n)
-            .map(|_| FRAGMENTS[(next() % FRAGMENTS.len() as u64) as usize])
-            .collect();
+    for text in documents(FRAGMENTS.to_vec()) {
         docs += 1;
+        let fronted = format!("---\ntitle: {}\n---\n{text}", "x".repeat(docs % 37 + 1));
+        assert_front_matter_then_body_alone(&fronted, front_matter(&fronted).unwrap());
+        if let Some(range) = front_matter(&text) {
+            front += 1;
+            assert_front_matter_then_body_alone(&text, range);
+            continue;
+        }
         let new = analyze(&text).0;
         let old = head::highlight(&text);
         let new_styles = bytes_styles(text.len(), new.iter().map(|s| (s.range.clone(), s.style)));
@@ -274,6 +513,7 @@ fn analyze_spans_differ_from_head_only_where_intended() {
                         syntax: st.syntax,
                         list_marker: st.list_marker,
                         html: st.html,
+                        meta: false,
                     },
                 )
             }),
@@ -357,7 +597,8 @@ fn analyze_spans_differ_from_head_only_where_intended() {
          `>` {}/{}, `>` continuing a code span or inline HTML {}/0, \
          fenced-block last line {}/{}, heading {}/{}; tab-indented item markers {} now marked; \
          now syntax: escape and hard-break backslashes {}, autolink brackets {}, reference \
-         link brackets and labels {}, reference definitions {}; {} unexpected",
+         link brackets and labels {}, reference definitions {}; {} open with front matter; \
+         {} unexpected",
         c.quote_on,
         c.quote_off,
         c.continued_quote_on,
@@ -370,6 +611,7 @@ fn analyze_spans_differ_from_head_only_where_intended() {
         c.autolink,
         c.reference,
         c.definition,
+        front,
         unexpected.len()
     );
     if let Some(example) = examples.first() {

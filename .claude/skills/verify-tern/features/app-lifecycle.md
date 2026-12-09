@@ -21,10 +21,11 @@ This path needs the bundle, not `$D launch`. Build it with `script/bundle-mac`, 
 
 ```sh
 R=$PWD/target/verify-tern/bundle; export TERN_VERIFY_RUN=$R; mkdir -p $R
+rm -rf $R/recovery
 printf '# A\n' > "$R/a b é.md"; printf '# B\n' > $R/b.md
 T="$PWD/target/release/Tern.app/Contents/MacOS/tern"
 pgrep -f "$T" && echo "STOP: a bundle instance is already running and is not yours"
-open -a $PWD/target/release/Tern.app "$R/a b é.md"; sleep 3
+open --env TERN_RECOVERY_DIR=$R/recovery -a $PWD/target/release/Tern.app "$R/a b é.md"; sleep 3
 [ "$(pgrep -f "$T" | wc -l)" -eq 1 ] && pgrep -f "$T" > $R/tern.pid
 target/verify-tern/bin/winid "$(cat $R/tern.pid)"     # one line: one window
 open -a $PWD/target/release/Tern.app $R/b.md            # second window
@@ -42,6 +43,8 @@ swift -e 'import AppKit; for a in NSWorkspace.shared.urlsForApplications(toOpen:
 ```
 
 ## Gotchas
+
+- `open` starts the bundle with launchd's environment, not your shell's. Pass `--env TERN_RECOVERY_DIR=…` on the launch that starts the process, or the bundle uses the real `~/Library/Application Support/Tern/Recovery`: it reopens the user's own unsaved drafts and writes test text there. Later `open -a` calls that reach the running instance need no `--env`.
 
 - `$D doctor` accepts the bundle binary as well as `target/release/tern`.
 - Record the PID only when exactly one bundle instance is running and none was running before `open -a`. Otherwise the PID may not be yours. `$D stop` kills only that PID and also clears a stale `tern.pid` after a quit.

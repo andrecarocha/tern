@@ -21,7 +21,8 @@ issue if you want to discuss priorities.
 
 ## v0.2: Writing experience
 
-- [ ] Find and replace (⌘F / ⌥⌘F)
+- [x] Find (⌘F, ⌘G, ⇧⌘G)
+- [ ] Replace (⌥⌘F)
 - [x] Hide markup when the cursor is not on the line (Typora-style "live preview")
 - [ ] Inline image previews
 - [ ] Fenced code block syntax highlighting (tree-sitter)
@@ -37,7 +38,8 @@ issue if you want to discuss priorities.
 - [ ] Folder sidebar (open a directory of notes)
 - [ ] Quick open (⌘P) with fuzzy search
 - [ ] Reload when the file changes on disk; conflict handling
-- [ ] Autosave and session restore
+- [x] Autosave unsaved work and restore it after a crash
+- [ ] Session restore (reopen clean windows and scroll positions)
 - [ ] Tabs, or native macOS window tabbing
 - [ ] Recent files
 

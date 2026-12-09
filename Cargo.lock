@@ -5607,8 +5607,10 @@ dependencies = [
  "env_logger",
  "futures",
  "gpui",
+ "log",
  "objc2",
  "tern_core",
+ "unicode-segmentation",
  "url",
 ]
 
@@ -5616,6 +5618,10 @@ dependencies = [
 name = "tern_core"
 version = "0.1.0"
 dependencies = [
+ "core-foundation 0.10.0",
+ "core-foundation-sys",
+ "libc",
+ "log",
  "proptest",
  "pulldown-cmark",
  "ropey",

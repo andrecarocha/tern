@@ -10,20 +10,22 @@
 //!   nearly free.
 
 use std::collections::HashMap;
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
 use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, Element, ElementId, ElementInputHandler,
     Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable, FontStyle, FontWeight,
-    GlobalElementId, InspectorElementId, IntoElement, LayoutId, MouseButton, MouseDownEvent,
+    GlobalElementId, Hsla, InspectorElementId, IntoElement, LayoutId, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, Render, ScrollWheelEvent, SharedString,
-    StrikethroughStyle, Style, Task, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window,
-    WrappedLine, actions, div, fill, font, point, prelude::*, px, relative, size,
+    StrikethroughStyle, Style, Subscription, Task, TextAlign, TextRun, UTF16Selection,
+    UnderlineStyle, Window, WrappedLine, actions, div, fill, font, point, prelude::*, px, relative,
+    size,
 };
 use tern_core::live::{DisplayLine, LineKind, LinePlan, Live, TableRow, TaskBox};
-use tern_core::markdown::{self, Span, Structure};
+use tern_core::markdown::{self, OutlineItem, Span, Structure};
+use tern_core::search::Matches;
 use tern_core::table::{Align, Inline};
 use tern_core::{Document, EditKind, Selection};
 
@@ -97,8 +99,50 @@ pub enum ViewMode {
 
 /// Emitted whenever content or selection changes, so chrome (outline, status
 /// bar, window title) can refresh without re-rendering on every cursor blink.
+/// The outline already matches the text when it fires.
 pub enum EditorEvent {
     Changed,
+}
+
+/// Which match a find command selects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FindStep {
+    /// The first match at or after the start of the selection, so a query
+    /// grows in place as it is typed.
+    FromSelection,
+    Next,
+    Previous,
+}
+
+/// The open find bar's query and what it found. `render` starts a background
+/// search whenever the results are not for the current query and document
+/// version.
+#[derive(Default)]
+struct Search {
+    query: String,
+    /// The latest results. They trail the query and document while a search
+    /// runs, so highlights and the count don't flicker as either changes.
+    found: Option<Found>,
+    /// The search in flight and the document version it searches.
+    running: Option<(u64, Task<()>)>,
+    /// A step asked for while the results were stale, and when. An edit, a
+    /// selection change or a focus change since then cancels it, so a late
+    /// search never moves the selection under the user's typing.
+    pending: Option<(FindStep, Moment)>,
+}
+
+/// What a waiting find step must still find when its search lands.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Moment {
+    version: u64,
+    selection: Selection,
+    focused: bool,
+}
+
+struct Found {
+    query: String,
+    version: u64,
+    matches: Matches,
 }
 
 pub struct Editor {
@@ -109,6 +153,8 @@ pub struct Editor {
     highlights: Vec<Span>,
     structure: Structure,
     highlights_version: Option<u64>,
+    #[cfg(test)]
+    parses: usize,
 
     mode: ViewMode,
     /// Lines showing raw source in Formatted mode, from the selection. Kept
@@ -119,6 +165,8 @@ pub struct Editor {
     /// Column widths keyed by `Table::content_hash`, so edits elsewhere don't
     /// force re-measuring every visible table.
     table_columns: HashMap<u64, TableWidths>,
+    /// `None` while the find bar is closed, which costs nothing per edit.
+    search: Option<Search>,
 
     scroll_y: Pixels,
     /// Measured height of each logical line at `measured_wrap_width`.
@@ -141,6 +189,10 @@ pub struct Editor {
     cursor_visible: bool,
     blink_epoch: usize,
     _blink_task: Option<Task<()>>,
+    /// The editor has focus in the key window. Blinking only runs then, so
+    /// background windows don't redraw.
+    has_keyboard: bool,
+    _keyboard_subscriptions: [Subscription; 3],
 }
 
 #[derive(Clone)]
@@ -257,6 +309,89 @@ impl LaidLine {
             None => local,
         }
     }
+
+    /// The display offset where each wrapped row after the first starts.
+    fn row_starts(&self) -> impl Iterator<Item = usize> + '_ {
+        let runs = self.wrapped.runs();
+        self.wrapped
+            .wrap_boundaries()
+            .iter()
+            .map(move |b| runs[b.run_ix].glyphs[b.glyph_ix].index)
+    }
+
+    /// Display offsets from the start of the first wrapped row that the
+    /// window-space span `top..bottom` shows to the end of the last one.
+    fn shown_offsets(&self, top: Pixels, bottom: Pixels) -> RangeInclusive<usize> {
+        let row_at = |y: Pixels| ((y - self.origin.y) / self.line_height).max(0.) as usize;
+        let len = self.wrapped.len();
+        let start = match row_at(top) {
+            0 => 0,
+            row => self.row_starts().nth(row - 1).unwrap_or(len),
+        };
+        let end = self.row_starts().nth(row_at(bottom)).unwrap_or(len);
+        start..=end
+    }
+
+    /// `WrappedLine::position_for_index` for each of the ascending display
+    /// offsets in `indices`, in one walk over the glyphs instead of one walk
+    /// per offset. An offset flagged as leading, the start of a range, that
+    /// falls on a wrap boundary is placed at the start of the lower row, not
+    /// at the end of the row above as gpui places it. The walk only matches
+    /// gpui while wrap boundaries rise with the offset, which wrapped
+    /// right-to-left text breaks.
+    fn positions(&self, indices: &[(usize, bool)]) -> Vec<Option<Point<Pixels>>> {
+        let layout = &self.wrapped.unwrapped_layout;
+        let mut glyphs = layout.runs.iter().flat_map(|run| &run.glyphs).peekable();
+        let mut x_for = |ix: usize| {
+            while glyphs.next_if(|g| g.index < ix).is_some() {}
+            glyphs.peek().map_or(layout.width, |g| g.position.x)
+        };
+        let mut row_starts = self.row_starts().peekable();
+        let (mut row, mut row_x) = (0, px(0.));
+        indices
+            .iter()
+            .map(|&(ix, leading)| {
+                if ix > layout.len {
+                    return None;
+                }
+                while let Some(start) =
+                    row_starts.next_if(|&start| ix > start || (leading && ix == start))
+                {
+                    row += 1;
+                    row_x = x_for(start);
+                }
+                Some(point(x_for(ix) - row_x, self.line_height * row as f32))
+            })
+            .collect()
+    }
+
+    /// One rectangle per visual row from `p0` to `p1`, positions in the
+    /// wrapped line. `past_end` widens the last one to show a selection
+    /// continues onto the next line.
+    fn row_bounds(
+        &self,
+        p0: Point<Pixels>,
+        p1: Point<Pixels>,
+        wrap_width: Pixels,
+        past_end: bool,
+    ) -> Vec<Bounds<Pixels>> {
+        let lh = self.line_height;
+        let (r0, r1) = ((p0.y / lh) as usize, (p1.y / lh) as usize);
+        (r0..=r1)
+            .filter_map(|row| {
+                let x0 = if row == r0 { p0.x } else { px(0.) };
+                let x1 = if row == r1 {
+                    p1.x + if past_end { px(6.) } else { px(0.) }
+                } else {
+                    wrap_width
+                };
+                (x1 > x0).then(|| {
+                    let origin = self.origin + point(x0, lh * row as f32);
+                    Bounds::new(origin, size(x1 - x0, lh))
+                })
+            })
+            .collect()
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -273,25 +408,55 @@ const PRESS_SLOP: Pixels = px(4.);
 struct EditorLayout {
     /// Document version the layout was built from.
     version: u64,
+    /// The editor's bounds in window space. Rows outside it aren't seen.
+    bounds: Bounds<Pixels>,
     wrap_width: Pixels,
     lines: Vec<LaidLine>,
     first_line_ix: usize,
 }
 
+#[derive(Debug, PartialEq)]
+struct SelectionLook {
+    caret: bool,
+    color: Hsla,
+}
+
 impl EventEmitter<EditorEvent> for Editor {}
 
 impl Editor {
-    pub fn new(document: Document, theme: Theme, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        document: Document,
+        theme: Theme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let focus_handle = cx.focus_handle();
+        // A window that is key when it opens sends its first focus-in before
+        // these focus listeners are active, so activation re-reads the state too.
+        let keyboard_subscriptions = [
+            cx.on_focus_in(&focus_handle, window, |editor, window, cx| {
+                editor.sync_keyboard(window, cx)
+            }),
+            cx.on_focus_out(&focus_handle, window, |editor, _, window, cx| {
+                editor.sync_keyboard(window, cx)
+            }),
+            cx.observe_window_activation(window, |editor, window, cx| {
+                editor.sync_keyboard(window, cx)
+            }),
+        ];
         let mut editor = Self {
             document,
-            focus_handle: cx.focus_handle(),
+            focus_handle,
             theme,
             highlights: Vec::new(),
             structure: Structure::default(),
             highlights_version: None,
+            #[cfg(test)]
+            parses: 0,
             mode: ViewMode::Source,
             active_lines: 0..0,
             table_columns: HashMap::new(),
+            search: None,
             scroll_y: px(0.),
             line_heights: Vec::new(),
             measured_wrap_width: px(0.),
@@ -305,8 +470,10 @@ impl Editor {
             cursor_visible: true,
             blink_epoch: 0,
             _blink_task: None,
+            has_keyboard: false,
+            _keyboard_subscriptions: keyboard_subscriptions,
         };
-        editor.pause_blink(cx);
+        editor.refresh_highlights();
         editor
     }
 
@@ -346,6 +513,156 @@ impl Editor {
         self.changed(cx);
     }
 
+    // ---- find ------------------------------------------------------------
+
+    /// Search for `query`, ignoring case, and take `step` once the matches are
+    /// found. The matches follow the document until [`Self::end_find`].
+    pub fn find(
+        &mut self,
+        query: &str,
+        step: Option<FindStep>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let search = self.search.get_or_insert_default();
+        if search.query != query {
+            search.query = query.into();
+            search.running = None;
+        }
+        search.pending = None;
+        match step {
+            Some(step) => self.find_step(step, window, cx),
+            None => cx.notify(),
+        }
+    }
+
+    /// Select the next or previous match, as soon as the matches are current.
+    pub fn find_step(&mut self, step: FindStep, window: &Window, cx: &mut Context<Self>) {
+        if self.current_results().is_some() {
+            self.select_match(step, cx);
+        } else {
+            let now = self.moment(window);
+            if let Some(search) = &mut self.search {
+                search.pending = Some((step, now));
+                cx.notify();
+            }
+        }
+    }
+
+    fn moment(&self, window: &Window) -> Moment {
+        Moment {
+            version: self.document.version(),
+            selection: self.document.selection(),
+            focused: self.focus_handle.is_focused(window),
+        }
+    }
+
+    pub fn end_find(&mut self, cx: &mut Context<Self>) {
+        if self.search.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// The find bar's count, once there is something to count.
+    pub fn find_label(&self) -> Option<String> {
+        let selection = self.document.selection().range();
+        self.shown_matches()
+            .map(|matches| matches.label(&selection))
+    }
+
+    pub fn find_count(&self) -> usize {
+        self.shown_matches().map_or(0, Matches::len)
+    }
+
+    /// Matches to draw: the latest results, unless the query is empty.
+    fn shown_matches(&self) -> Option<&Matches> {
+        let search = self.search.as_ref().filter(|s| !s.query.is_empty())?;
+        search.found.as_ref().map(|found| &found.matches)
+    }
+
+    /// The selection, when it is one of the shown matches.
+    fn current_match(&self) -> Option<Range<usize>> {
+        let selection = self.document.selection().range();
+        self.shown_matches()?.index_of(&selection)?;
+        Some(selection)
+    }
+
+    /// The results, if they are for the current query and document version.
+    fn current_results(&self) -> Option<&Matches> {
+        let search = self.search.as_ref()?;
+        let found = search.found.as_ref()?;
+        (found.query == search.query && found.version == self.document.version())
+            .then_some(&found.matches)
+    }
+
+    fn select_match(&mut self, step: FindStep, cx: &mut Context<Self>) {
+        let Some(matches) = self.current_results() else {
+            return;
+        };
+        let selection = self.document.selection().range();
+        let ix = match step {
+            FindStep::FromSelection => matches.next(selection.start),
+            FindStep::Next => matches.next(selection.end),
+            FindStep::Previous => matches.previous(selection.start),
+        };
+        if let Some(range) = ix.and_then(|ix| matches.get(ix)) {
+            self.apply(cx, |doc| {
+                doc.set_selection(Selection {
+                    anchor: range.start,
+                    head: range.end,
+                })
+            });
+        }
+    }
+
+    /// Start a background search if the results are stale and none is
+    /// running for this version.
+    fn sync_search(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.current_results().is_some() {
+            return;
+        }
+        let version = self.document.version();
+        let Some(search) = &mut self.search else {
+            return;
+        };
+        if search.running.as_ref().is_some_and(|(v, _)| *v == version) {
+            return;
+        }
+        let buffer = self.document.buffer().clone();
+        let query = search.query.clone();
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let found = cx
+                .background_spawn(async move {
+                    let matches = Matches::find(&buffer, &query);
+                    Found {
+                        query,
+                        version,
+                        matches,
+                    }
+                })
+                .await;
+            this.update_in(cx, |editor, window, cx| editor.found(found, window, cx))
+                .ok();
+        });
+        search.running = Some((version, task));
+    }
+
+    fn found(&mut self, found: Found, window: &Window, cx: &mut Context<Self>) {
+        let now = self.moment(window);
+        let Some(search) = &mut self.search else {
+            return;
+        };
+        search.running = None;
+        search.found = Some(found);
+        search.pending = search.pending.filter(|&(_, asked)| asked == now);
+        if self.current_results().is_some()
+            && let Some((step, _)) = self.search.as_mut().and_then(|s| s.pending.take())
+        {
+            self.select_match(step, cx);
+        }
+        cx.notify();
+    }
+
     // ---- state plumbing --------------------------------------------------
 
     /// Run `f` against the document, then keep caches in sync.
@@ -378,14 +695,32 @@ impl Editor {
     }
 
     fn changed(&mut self, cx: &mut Context<Self>) {
+        self.refresh_highlights();
         self.pause_blink(cx);
         cx.emit(EditorEvent::Changed);
         cx.notify();
     }
 
+    fn sync_keyboard(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let has_keyboard = self.has_keyboard_in(window);
+        if has_keyboard != self.has_keyboard {
+            self.has_keyboard = has_keyboard;
+            self.pause_blink(cx);
+            cx.notify();
+        }
+    }
+
+    fn has_keyboard_in(&self, window: &Window) -> bool {
+        window.is_window_active() && self.focus_handle.is_focused(window)
+    }
+
     fn pause_blink(&mut self, cx: &mut Context<Self>) {
         self.cursor_visible = true;
         self.blink_epoch += 1;
+        if !self.has_keyboard || !self.document.selection().range().is_empty() {
+            self._blink_task = None;
+            return;
+        }
         let epoch = self.blink_epoch;
         self._blink_task = Some(cx.spawn(async move |this, cx| {
             loop {
@@ -414,7 +749,20 @@ impl Editor {
         if self.highlights_version != Some(version) {
             (self.highlights, self.structure) = markdown::analyze(&self.document.text());
             self.highlights_version = Some(version);
+            #[cfg(test)]
+            {
+                self.parses += 1;
+            }
         }
+    }
+
+    #[cfg(test)]
+    pub fn parses(&self) -> usize {
+        self.parses
+    }
+
+    pub fn outline(&self) -> &[OutlineItem] {
+        &self.structure.headings
     }
 
     fn live(&self) -> Live<'_> {
@@ -776,6 +1124,7 @@ impl Editor {
 
         EditorLayout {
             version: self.document.version(),
+            bounds,
             wrap_width,
             lines,
             first_line_ix,
@@ -801,9 +1150,15 @@ impl Editor {
             line_height,
         } = self.line_font(&range);
 
-        // Build styled runs for this line, splitting at the IME marked range.
+        // Build styled runs for this line, splitting at the IME marked range
+        // and at the selected find match, whose text is dark on its solid
+        // highlight.
         let mut runs: Vec<TextRun> = Vec::new();
         let marked = self.marked_range.clone();
+        let found = self.current_match();
+        let inside = |r: &Option<Range<usize>>, w: &[usize]| {
+            r.as_ref().is_some_and(|r| w[0] >= r.start && w[1] <= r.end)
+        };
         for span in &self.highlights[first..] {
             if span.range.start >= range.end {
                 break;
@@ -811,20 +1166,20 @@ impl Editor {
             let start = span.range.start.max(range.start);
             let end = span.range.end.min(range.end);
             let mut cuts = vec![start, end];
-            if let Some(m) = &marked {
-                for b in [m.start, m.end] {
-                    if b > start && b < end {
-                        cuts.push(b);
-                    }
+            for b in marked.iter().chain(&found).flat_map(|r| [r.start, r.end]) {
+                if b > start && b < end {
+                    cuts.push(b);
                 }
             }
             cuts.sort_unstable();
             for w in cuts.windows(2) {
                 if w[1] > w[0] {
-                    let is_marked = marked
-                        .as_ref()
-                        .is_some_and(|m| w[0] >= m.start && w[1] <= m.end);
-                    runs.push(self.text_run(&span.style, heading, w[1] - w[0], is_marked));
+                    let mut run =
+                        self.text_run(&span.style, heading, w[1] - w[0], inside(&marked, w));
+                    if inside(&found, w) {
+                        run.color = self.theme.find_current_text;
+                    }
+                    runs.push(run);
                 }
             }
         }
@@ -1125,6 +1480,8 @@ impl Editor {
             theme.heading
         } else if style.link {
             theme.link
+        } else if style.meta {
+            theme.meta
         } else if mono {
             theme.code_text
         } else if style.quote {
@@ -1164,11 +1521,29 @@ impl Editor {
         }
     }
 
-    /// Quads for the selection highlight, one per visual row.
-    fn selection_quads(&self, layout: &EditorLayout) -> Vec<PaintQuad> {
+    /// The caret shows only with the keyboard and no selection. The selection
+    /// grays out without the keyboard, like other macOS text views. Find
+    /// highlights keep their colors either way.
+    fn selection_look(&self, window: &Window) -> SelectionLook {
+        let has_keyboard = self.has_keyboard_in(window);
+        SelectionLook {
+            caret: has_keyboard
+                && self.cursor_visible
+                && self.document.selection().range().is_empty(),
+            color: if has_keyboard {
+                self.theme.selection
+            } else {
+                self.theme.selection_inactive
+            },
+        }
+    }
+
+    /// Quads for the selection highlight, one per visual row. A selected
+    /// find match is drawn by `match_quads` instead.
+    fn selection_quads(&self, layout: &EditorLayout, color: Hsla) -> Vec<PaintQuad> {
         let sel = self.document.selection().range();
         let mut quads = Vec::new();
-        if sel.is_empty() {
+        if sel.is_empty() || self.current_match().is_some() {
             return quads;
         }
         for line in &layout.lines {
@@ -1176,32 +1551,64 @@ impl Editor {
             if sel.end < line.start || sel.start > line_end {
                 continue;
             }
-            let local_start = sel.start.max(line.start) - line.start;
-            let local_end = sel.end.min(line_end) - line.start;
-            let lh = line.line_height;
-            let (Some(p0), Some(p1)) = (
-                line.wrapped
-                    .position_for_index(line.display_ix(local_start), lh),
-                line.wrapped
-                    .position_for_index(line.display_ix(local_end), lh),
-            ) else {
+            let ends = [
+                (sel.start.max(line.start), true),
+                (sel.end.min(line_end), false),
+            ]
+            .map(|(offset, leading)| (line.display_ix(offset - line.start), leading));
+            let [Some(p0), Some(p1)] = line.positions(&ends)[..] else {
                 continue;
             };
             let past_end = sel.end > line_end;
-            let (r0, r1) = ((p0.y / lh) as usize, (p1.y / lh) as usize);
-            for row in r0..=r1 {
-                let x0 = if row == r0 { p0.x } else { px(0.) };
-                let x1 = if row == r1 {
-                    p1.x + if past_end { px(6.) } else { px(0.) }
-                } else {
-                    layout.wrap_width
+            for bounds in line.row_bounds(p0, p1, layout.wrap_width, past_end) {
+                quads.push(fill(bounds, color));
+            }
+        }
+        quads
+    }
+
+    /// Quads behind the find matches on screen, the selected match solid.
+    /// They hug the glyphs rather than filling the line height. Only matches
+    /// on the wrapped rows in view are placed, so a long line with thousands
+    /// of matches costs one walk over its glyphs.
+    fn match_quads(&self, layout: &EditorLayout) -> Vec<PaintQuad> {
+        let Some(matches) = self.shown_matches() else {
+            return Vec::new();
+        };
+        let current = self.current_match();
+        let mut quads = Vec::new();
+        for line in &layout.lines {
+            if matches!(line.live, Some(LiveLine::Rule | LiveLine::Grid(_))) {
+                continue;
+            }
+            let line_end = line.start + line.len;
+            let display =
+                |offset: usize| line.display_ix(offset.clamp(line.start, line_end) - line.start);
+            let shown = line.shown_offsets(layout.bounds.top(), layout.bounds.bottom());
+            let in_line = matches.overlapping(line.start..line_end);
+            let first = in_line.partition_point(|m| display(m.end) <= *shown.start());
+            let last = in_line.partition_point(|m| display(m.start) <= *shown.end());
+            let in_view = &in_line[first..last.max(first)];
+            let ends: Vec<(usize, bool)> = in_view
+                .iter()
+                .flat_map(|m| [(display(m.start), true), (display(m.end), false)])
+                .collect();
+            let points = line.positions(&ends);
+            for (found, ends) in in_view.iter().zip(points.as_chunks::<2>().0) {
+                let [Some(p0), Some(p1)] = *ends else {
+                    continue;
                 };
-                if x1 > x0 {
-                    let origin = line.origin + point(x0, lh * row as f32);
-                    quads.push(fill(
-                        Bounds::new(origin, size(x1 - x0, lh)),
-                        self.theme.selection,
-                    ));
+                let color = if current.as_ref() == Some(found) {
+                    self.theme.find_current
+                } else {
+                    self.theme.find_match
+                };
+                for row in line.row_bounds(p0, p1, layout.wrap_width, false) {
+                    let bounds = Bounds::new(
+                        point(row.origin.x - px(1.), row.origin.y + row.size.height * 0.1),
+                        size(row.size.width + px(2.), row.size.height * 0.8),
+                    );
+                    quads.push(fill(bounds, color).corner_radii(px(3.)));
                 }
             }
         }
@@ -1337,7 +1744,8 @@ impl EntityInputHandler for Editor {
 }
 
 impl Render for Editor {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_search(window, cx);
         macro_rules! on {
             ($action:ty, |$doc:ident| $body:expr) => {
                 cx.listener(
@@ -1485,8 +1893,11 @@ impl Element for EditorElement {
         let editor = self.editor.read(cx);
         let focus_handle = editor.focus_handle.clone();
         let theme = editor.theme.clone();
-        let selection_quads = editor.selection_quads(layout);
-        let caret = (focus_handle.is_focused(window) && editor.cursor_visible)
+        let look = editor.selection_look(window);
+        let selection_quads = editor.selection_quads(layout, look.color);
+        let match_quads = editor.match_quads(layout);
+        let caret = look
+            .caret
             .then(|| editor.caret_position(editor.document.selection().head))
             .flatten();
 
@@ -1528,7 +1939,7 @@ impl Element for EditorElement {
                 }
             }
 
-            for quad in selection_quads {
+            for quad in selection_quads.into_iter().chain(match_quads) {
                 window.paint_quad(quad);
             }
 
@@ -1624,4 +2035,572 @@ fn fit_columns(natural: &[Pixels], wrap_width: Pixels) -> Rc<TableColumns> {
         })
         .collect();
     Rc::new(TableColumns { columns, width: x })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::hint::black_box;
+    use std::time::Duration;
+
+    use gpui::{TestAppContext, VisualTestContext, WindowHandle};
+
+    use super::*;
+    use crate::workspace::Workspace;
+
+    fn look(editor: &Entity<Editor>, cx: &mut VisualTestContext) -> SelectionLook {
+        cx.update(|window, cx| editor.read(cx).selection_look(window))
+    }
+
+    fn redraws_over_blinks(
+        editor: &Entity<Editor>,
+        blinks: u32,
+        cx: &mut VisualTestContext,
+    ) -> usize {
+        let count = Rc::new(Cell::new(0));
+        let counter = count.clone();
+        let _observer =
+            cx.update(|_, cx| cx.observe(editor, move |_, _| counter.set(counter.get() + 1)));
+        cx.executor().advance_clock(CURSOR_BLINK * blinks);
+        cx.run_until_parked();
+        count.get()
+    }
+
+    #[gpui::test]
+    async fn caret_blinks_only_while_the_window_has_the_keyboard(cx: &mut TestAppContext) {
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::new(Document::new(), None, window, cx));
+        let editor = workspace.read_with(cx, |workspace, _| workspace.editor().clone());
+        cx.update(|window, cx| {
+            window.activate_window();
+            window.focus(&editor.focus_handle(cx));
+        });
+        cx.run_until_parked();
+        let theme = editor.read_with(cx, |editor, _| editor.theme.clone());
+        assert_eq!(
+            look(&editor, cx),
+            SelectionLook {
+                caret: true,
+                color: theme.selection
+            }
+        );
+        assert!(
+            redraws_over_blinks(&editor, 4, cx) >= 4,
+            "focused window blinks"
+        );
+
+        cx.deactivate_window();
+        assert_eq!(
+            redraws_over_blinks(&editor, 4, cx),
+            0,
+            "background window stays idle"
+        );
+        assert_eq!(
+            look(&editor, cx),
+            SelectionLook {
+                caret: false,
+                color: theme.selection_inactive
+            },
+            "background window hides the caret and grays the selection"
+        );
+
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        assert!(
+            redraws_over_blinks(&editor, 4, cx) >= 4,
+            "blinks again once reactivated"
+        );
+    }
+
+    #[gpui::test]
+    async fn caret_does_not_blink_over_a_selection(cx: &mut TestAppContext) {
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::new(Document::new(), None, window, cx));
+        let editor = workspace.read_with(cx, |workspace, _| workspace.editor().clone());
+        cx.update(|window, cx| {
+            window.activate_window();
+            window.focus(&editor.focus_handle(cx));
+            editor.update(cx, |editor, cx| {
+                editor.apply(cx, |doc| {
+                    doc.insert("word");
+                    doc.select_all();
+                })
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(redraws_over_blinks(&editor, 4, cx), 0);
+        let theme = editor.read_with(cx, |editor, _| editor.theme.clone());
+        assert_eq!(
+            look(&editor, cx),
+            SelectionLook {
+                caret: false,
+                color: theme.selection
+            },
+            "no caret next to a selection"
+        );
+    }
+
+    #[gpui::test]
+    async fn caret_stops_blinking_when_the_editor_loses_focus(cx: &mut TestAppContext) {
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::new(Document::new(), None, window, cx));
+        let editor = workspace.read_with(cx, |workspace, _| workspace.editor().clone());
+        cx.update(|window, cx| {
+            window.activate_window();
+            window.focus(&editor.focus_handle(cx));
+        });
+        cx.run_until_parked();
+        cx.update(|window, _| window.blur());
+        cx.run_until_parked();
+        assert_eq!(redraws_over_blinks(&editor, 4, cx), 0);
+        let theme = editor.read_with(cx, |editor, _| editor.theme.clone());
+        assert_eq!(
+            look(&editor, cx),
+            SelectionLook {
+                caret: false,
+                color: theme.selection_inactive
+            }
+        );
+    }
+
+    /// A key window on `text` with the editor focused and the app's key
+    /// bindings, so keystrokes reach the find bar as they do in the app.
+    fn key_window_on(text: &str, cx: &mut TestAppContext) -> (Entity<Editor>, VisualTestContext) {
+        cx.update(crate::bind_keys);
+        let text = text.to_string();
+        let handle = cx.add_window(move |window, cx| {
+            Workspace::new(Document::from_text(&text), None, window, cx)
+        });
+        let mut cx = VisualTestContext::from_window(handle.into(), cx);
+        let editor = handle
+            .update(&mut cx, |workspace, window, cx| {
+                window.activate_window();
+                window.focus(&workspace.editor().focus_handle(cx));
+                workspace.editor().clone()
+            })
+            .unwrap();
+        cx.run_until_parked();
+        (editor, cx)
+    }
+
+    /// The colors the editor paints behind the text, by theme name: the
+    /// selection first, then the find highlights.
+    fn painted_highlights(
+        editor: &Entity<Editor>,
+        cx: &mut VisualTestContext,
+    ) -> Vec<&'static str> {
+        cx.update(|window, cx| {
+            let editor = editor.read(cx);
+            let layout = editor.layout.as_ref().unwrap();
+            let theme = &editor.theme;
+            let names = [
+                (theme.selection, "selection"),
+                (theme.selection_inactive, "selection_inactive"),
+                (theme.find_match, "find_match"),
+                (theme.find_current, "find_current"),
+            ];
+            editor
+                .selection_quads(layout, editor.selection_look(window).color)
+                .into_iter()
+                .chain(editor.match_quads(layout))
+                .map(|quad| {
+                    names
+                        .iter()
+                        .find(|(color, _)| quad.background == (*color).into())
+                        .map_or("other", |(_, name)| *name)
+                })
+                .collect()
+        })
+    }
+
+    #[gpui::test]
+    async fn find_field_takes_the_caret_and_done_gives_it_back(cx: &mut TestAppContext) {
+        let (editor, mut cx) = key_window_on("Some text.", cx);
+        let cx = &mut cx;
+        assert!(look(&editor, cx).caret);
+        assert!(redraws_over_blinks(&editor, 4, cx) >= 4, "editor blinks");
+
+        cx.simulate_keystrokes("cmd-f");
+        cx.run_until_parked();
+        assert_eq!(
+            redraws_over_blinks(&editor, 4, cx),
+            0,
+            "no blinking while the find field has the keyboard"
+        );
+        assert!(
+            !look(&editor, cx).caret,
+            "the field's caret is the only one"
+        );
+
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(look(&editor, cx).caret, "caret back in the text");
+        assert!(
+            redraws_over_blinks(&editor, 4, cx) >= 4,
+            "blinks again after Done"
+        );
+    }
+
+    #[gpui::test]
+    async fn find_highlights_keep_their_colors_while_the_field_has_the_keyboard(
+        cx: &mut TestAppContext,
+    ) {
+        let (editor, mut cx) = key_window_on("tern and tern", cx);
+        let cx = &mut cx;
+        cx.simulate_keystrokes("cmd-f");
+        cx.simulate_input("tern");
+        cx.run_until_parked();
+        assert_eq!(
+            editor.read_with(cx, |editor, _| editor.document.selection().range()),
+            0..4
+        );
+        assert_eq!(
+            painted_highlights(&editor, cx),
+            ["find_current", "find_match"],
+            "the selected match shows as the current match, not a gray selection"
+        );
+
+        cx.deactivate_window();
+        assert_eq!(
+            painted_highlights(&editor, cx),
+            ["find_current", "find_match"],
+            "an inactive window keeps the find colors"
+        );
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+
+        cx.simulate_keystrokes("cmd-a");
+        cx.simulate_input("zzz");
+        cx.run_until_parked();
+        assert_eq!(
+            painted_highlights(&editor, cx),
+            ["selection_inactive"],
+            "with no match, the editor's selection grays while the field has the keyboard"
+        );
+
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert_eq!(
+            painted_highlights(&editor, cx),
+            ["selection"],
+            "Done returns the keyboard and the selection's color"
+        );
+        assert!(!look(&editor, cx).caret, "no caret over a selection");
+    }
+
+    fn editor_on(text: &str, cx: &mut TestAppContext) -> WindowHandle<Editor> {
+        let document = Document::from_text(text);
+        let handle = cx.add_window(|window, cx| Editor::new(document, Theme::light(), window, cx));
+        cx.run_until_parked();
+        handle
+    }
+
+    fn find(query: &str, editor: WindowHandle<Editor>, cx: &mut TestAppContext) {
+        editor
+            .update(cx, |editor, window, cx| {
+                editor.find(query, None, window, cx)
+            })
+            .unwrap();
+        cx.run_until_parked();
+    }
+
+    /// A note with an image embedded as `len` bytes of base64 on one line.
+    fn inline_image(len: usize) -> String {
+        const BASE64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let data: String = (0..len)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                BASE64[(seed % 64) as usize] as char
+            })
+            .collect();
+        format!("# Long line\n\n![img](data:image/png;base64,{data})\n\nAfter the image.\n")
+    }
+
+    #[gpui::test]
+    fn one_walk_positions_match_gpui_at_every_offset(cx: &mut TestAppContext) {
+        let editor = editor_on(&"Wrapped text with é, 日本語 and 🦀 in it. ".repeat(60), cx);
+        editor
+            .read_with(cx, |editor, _| {
+                let line = &editor.layout.as_ref().unwrap().lines[0];
+                assert!(line.wrapped.wrap_boundaries().len() > 10, "the line wraps");
+                let offsets = 0..=line.wrapped.len() + 1;
+                let expected: Vec<_> = offsets
+                    .clone()
+                    .map(|ix| line.wrapped.position_for_index(ix, line.line_height))
+                    .collect();
+                let trailing: Vec<_> = offsets.clone().map(|ix| (ix, false)).collect();
+                assert_eq!(line.positions(&trailing), expected);
+
+                let row_starts: Vec<usize> = line.row_starts().collect();
+                let leading_expected: Vec<_> = offsets
+                    .clone()
+                    .zip(expected)
+                    .map(|(ix, at)| match row_starts.iter().position(|&s| s == ix) {
+                        Some(row) => Some(point(px(0.), line.line_height * (row + 1) as f32)),
+                        None => at,
+                    })
+                    .collect();
+                let leading: Vec<_> = offsets.map(|ix| (ix, true)).collect();
+                assert_eq!(line.positions(&leading), leading_expected);
+            })
+            .unwrap();
+    }
+
+    /// A wrapped line of distinct words, and the first word that starts a
+    /// row after the first, as a document range.
+    fn word_starting_a_row(cx: &mut TestAppContext) -> (WindowHandle<Editor>, Range<usize>) {
+        let text: String = (0..400).map(|i| format!("w{i:04} ")).collect();
+        let editor = editor_on(&text, cx);
+        let word = editor
+            .read_with(cx, |editor, _| {
+                let line = &editor.layout.as_ref().unwrap().lines[0];
+                let start = line.row_starts().next().expect("the line wraps");
+                line.start + start..line.start + start + 5
+            })
+            .unwrap();
+        (editor, word)
+    }
+
+    /// The wrapped row of the line that the only quad sits on.
+    fn only_row(quads: &[PaintQuad], editor: &Editor) -> usize {
+        let line = &editor.layout.as_ref().unwrap().lines[0];
+        assert_eq!(quads.len(), 1, "one quad, not also a bar on the row above");
+        ((quads[0].bounds.center().y - line.origin.y) / line.line_height) as usize
+    }
+
+    #[gpui::test]
+    fn a_match_that_starts_a_row_is_drawn_only_on_that_row(cx: &mut TestAppContext) {
+        let (editor, word) = word_starting_a_row(cx);
+        let query = editor
+            .read_with(cx, |editor, _| {
+                editor.document.text()[word.clone()].to_string()
+            })
+            .unwrap();
+        find(&query, editor, cx);
+        editor
+            .read_with(cx, |editor, _| {
+                let quads = editor.match_quads(editor.layout.as_ref().unwrap());
+                assert_eq!(only_row(&quads, editor), 1);
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn a_selection_that_starts_a_row_is_drawn_only_on_that_row(cx: &mut TestAppContext) {
+        let (editor, word) = word_starting_a_row(cx);
+        editor
+            .update(cx, |editor, _, cx| {
+                editor.document.set_selection(Selection {
+                    anchor: word.start,
+                    head: word.end,
+                });
+                cx.notify();
+            })
+            .unwrap();
+        cx.run_until_parked();
+        editor
+            .read_with(cx, |editor, _| {
+                let quads =
+                    editor.selection_quads(editor.layout.as_ref().unwrap(), editor.theme.selection);
+                assert_eq!(only_row(&quads, editor), 1);
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn find_matches_inside_front_matter_and_highlights_its_glyphs(cx: &mut TestAppContext) {
+        let text = "---\ntitle: Hello\n---\n\n# Hello\n\nHello there.\n";
+        let editor = editor_on(text, cx);
+        editor
+            .update(cx, |editor, window, cx| {
+                editor.set_view_mode(ViewMode::Formatted, cx);
+                editor.find("hello", Some(FindStep::FromSelection), window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let first_quad = |editor: &Editor| {
+            let quads = editor.match_quads(editor.layout.as_ref().unwrap());
+            assert_eq!(quads.len(), 3, "one highlight per match");
+            quads[0].bounds
+        };
+        let selected = editor
+            .read_with(cx, |editor, _| {
+                assert_eq!(editor.find_label().as_deref(), Some("1 of 3"));
+                assert_eq!(editor.document.selection().range(), 11..16);
+                first_quad(editor)
+            })
+            .unwrap();
+
+        // With the caret below it, the front matter's fences collapse and its
+        // body still shows as written, so the highlight keeps its columns.
+        editor
+            .update(cx, |editor, _, cx| {
+                editor.document.set_selection(Selection {
+                    anchor: text.len(),
+                    head: text.len(),
+                });
+                cx.notify();
+            })
+            .unwrap();
+        cx.run_until_parked();
+        editor
+            .read_with(cx, |editor, _| {
+                assert_eq!(editor.find_label().as_deref(), Some("3 matches"));
+                let quad = first_quad(editor);
+                assert!(quad.top() < selected.top(), "the opening fence collapsed");
+                assert_eq!(
+                    (quad.left(), quad.right()),
+                    (selected.left(), selected.right())
+                );
+            })
+            .unwrap();
+
+        // The selection over the same bytes, drawn once find ends.
+        editor
+            .update(cx, |editor, _, cx| {
+                editor.document.set_selection(Selection {
+                    anchor: 11,
+                    head: 16,
+                });
+                editor.end_find(cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        editor
+            .read_with(cx, |editor, _| {
+                let selection =
+                    editor.selection_quads(editor.layout.as_ref().unwrap(), editor.theme.selection);
+                assert_eq!(selection.len(), 1);
+                let bounds = selection[0].bounds;
+                assert_eq!(bounds.left(), selected.left() + px(1.));
+                assert_eq!(bounds.right(), selected.right() - px(1.));
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn a_long_line_highlights_every_match_in_view_and_places_no_others(cx: &mut TestAppContext) {
+        let editor = editor_on(&inline_image(20_000), cx);
+        find("a", editor, cx);
+        editor
+            .update(cx, |editor, _, cx| {
+                editor.scroll_y = px(2_000.);
+                cx.notify();
+            })
+            .unwrap();
+        cx.run_until_parked();
+        editor
+            .read_with(cx, |editor, _| {
+                let layout = editor.layout.as_ref().unwrap();
+                let view = layout.bounds;
+                let whole_line = EditorLayout {
+                    bounds: Bounds::new(
+                        point(view.left(), px(-1e6)),
+                        size(view.size.width, px(2e6)),
+                    ),
+                    ..layout.clone()
+                };
+                let in_view = |quads: &[PaintQuad]| {
+                    quads
+                        .iter()
+                        .map(|q| q.bounds)
+                        .filter(|b| b.intersects(&view))
+                        .collect::<Vec<_>>()
+                };
+                let placed = editor.match_quads(layout);
+                let everywhere = editor.match_quads(&whole_line);
+                assert!(!in_view(&placed).is_empty());
+                assert_eq!(in_view(&placed), in_view(&everywhere));
+                let near_view = view.dilate(layout.lines[0].line_height);
+                let off_screen = |quads: &[PaintQuad]| {
+                    quads
+                        .iter()
+                        .filter(|q| !q.bounds.intersects(&near_view))
+                        .count()
+                };
+                assert!(off_screen(&everywhere) > 0, "the line runs past the view");
+                assert_eq!(off_screen(&placed), 0);
+            })
+            .unwrap();
+    }
+
+    /// CPU time of this thread, so other load on the machine doesn't count.
+    fn thread_cpu() -> Duration {
+        const CLOCK_THREAD_CPUTIME_ID: u32 = 16;
+        unsafe extern "C" {
+            fn clock_gettime_nsec_np(clock: u32) -> u64;
+        }
+        Duration::from_nanos(unsafe { clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) })
+    }
+
+    /// Placing find highlights on a 200 KB line with thousands of one-letter
+    /// matches, against one gpui position lookup per match edge. Run in
+    /// release:
+    ///
+    /// cargo test --release -p tern find_highlights_bench -- --ignored --nocapture
+    #[gpui::test]
+    #[ignore]
+    fn find_highlights_bench(cx: &mut TestAppContext) {
+        const RUNS: usize = 7;
+        let editor = editor_on(&inline_image(200_000), cx);
+        find("a", editor, cx);
+        editor
+            .read_with(cx, |editor, _| {
+                let layout = editor.layout.as_ref().unwrap();
+                let line = layout.lines.iter().max_by_key(|l| l.len).unwrap();
+                let matches = editor
+                    .shown_matches()
+                    .unwrap()
+                    .overlapping(line.start..line.start + line.len);
+                let lookups = || {
+                    matches
+                        .iter()
+                        .flat_map(|m| [m.start, m.end])
+                        .filter_map(|ix| {
+                            let ix = line.display_ix(ix - line.start);
+                            line.wrapped.position_for_index(ix, line.line_height)
+                        })
+                        .count()
+                };
+                let time = |f: &dyn Fn() -> usize| {
+                    let start = thread_cpu();
+                    let work = black_box(f());
+                    (thread_cpu() - start, work)
+                };
+                let (mut walk, mut per_edge) = (Vec::new(), Vec::new());
+                let (mut quads, mut points) = (0, 0);
+                for _ in 0..RUNS {
+                    let (t, n) = time(&|| editor.match_quads(black_box(layout)).len());
+                    walk.push(t);
+                    quads = n;
+                    let (t, n) = time(&lookups);
+                    per_edge.push(t);
+                    points = n;
+                }
+                let summary = |mut times: Vec<Duration>| {
+                    times.sort();
+                    format!(
+                        "median {:?}, range {:?} to {:?}",
+                        times[RUNS / 2],
+                        times[0],
+                        times[RUNS - 1]
+                    )
+                };
+                println!(
+                    "{} bytes on the line, {} matches on it, thread CPU time per call\n\
+                     match_quads:            {} quads, {}\n\
+                     lookup per match edge:  {} points, {}",
+                    line.len,
+                    matches.len(),
+                    quads,
+                    summary(walk),
+                    points,
+                    summary(per_edge)
+                );
+            })
+            .unwrap();
+    }
 }

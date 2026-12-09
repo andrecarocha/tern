@@ -3,7 +3,7 @@
 //! quit Apple Event) skips the unsaved-changes prompt. `install` adds that
 //! method to gpui's delegate class. Delete this module once gpui has the hook.
 
-use std::cell::{Cell, OnceCell};
+use std::cell::{Cell, RefCell};
 
 use futures::channel::mpsc;
 use gpui::App;
@@ -12,8 +12,8 @@ use objc2::runtime::{AnyClass, AnyObject, Imp, Sel};
 use objc2::{class, msg_send, sel};
 
 /// `NSApplicationTerminateReply` values.
-const TERMINATE_NOW: usize = 1;
-const TERMINATE_LATER: usize = 2;
+pub const TERMINATE_NOW: usize = 1;
+pub const TERMINATE_LATER: usize = 2;
 
 /// Where a quit stands, as `applicationShouldTerminate:` sees it.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -28,15 +28,12 @@ enum Termination {
 
 thread_local! {
     static TERMINATION: Cell<Termination> = const { Cell::new(Termination::Ask) };
-    static REQUESTS: OnceCell<mpsc::UnboundedSender<()>> = const { OnceCell::new() };
+    static REQUESTS: RefCell<Option<mpsc::UnboundedSender<()>>> = const { RefCell::new(None) };
 }
 
-/// Adds `applicationShouldTerminate:` to gpui's app delegate. Each quit that
-/// AppKit starts arrives on the returned channel, and AppKit waits until
-/// `quit` or `cancel` settles it. Call once, on the main thread.
-pub fn install() -> mpsc::UnboundedReceiver<()> {
-    let (tx, rx) = mpsc::unbounded();
-    REQUESTS.with(|requests| requests.set(tx)).ok();
+/// Adds `applicationShouldTerminate:` to gpui's app delegate. Call once per
+/// process, on the main thread.
+pub fn install() {
     let added = AnyClass::get(c"GPUIApplicationDelegate").is_some_and(|delegate| unsafe {
         class_addMethod(
             std::ptr::from_ref(delegate).cast_mut(),
@@ -52,6 +49,13 @@ pub fn install() -> mpsc::UnboundedReceiver<()> {
              so Dock Quit and logout won't ask about unsaved changes"
         );
     }
+}
+
+/// Each quit that AppKit starts from now on arrives here, and AppKit waits
+/// until `quit` or `cancel` settles it. Replaces the previous receiver.
+pub fn requests() -> mpsc::UnboundedReceiver<()> {
+    let (tx, rx) = mpsc::unbounded();
+    REQUESTS.set(Some(tx));
     rx
 }
 
@@ -72,6 +76,7 @@ pub fn cancel() {
     }
 }
 
+#[cfg(not(test))]
 fn reply(terminate: bool) {
     unsafe {
         let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
@@ -85,37 +90,71 @@ extern "C-unwind" fn should_terminate(_: &AnyObject, _: Sel, _: *mut AnyObject) 
     if TERMINATION.get() == Termination::Allowed {
         return TERMINATE_NOW;
     }
+    // With nobody to ask, waiting would hang the quit, so it goes ahead. The
+    // quit flush still snapshots unsaved text.
+    let asked = REQUESTS.with_borrow(|requests| {
+        requests
+            .as_ref()
+            .is_some_and(|tx| tx.unbounded_send(()).is_ok())
+    });
+    if !asked {
+        return TERMINATE_NOW;
+    }
     TERMINATION.set(Termination::Waiting);
-    REQUESTS.with(|requests| requests.get().map(|tx| tx.unbounded_send(())));
     TERMINATE_LATER
 }
 
 #[cfg(test)]
-mod tests {
-    use objc2::runtime::AnyObject;
-    use objc2::{class, msg_send};
+type OnReply = Box<dyn FnMut(bool)>;
 
-    use super::install;
+#[cfg(test)]
+thread_local! {
+    static REPLIES: RefCell<Option<OnReply>> = const { RefCell::new(None) };
+}
 
-    const NS_TERMINATE_LATER: usize = 2;
+/// In tests, replies to AppKit go to `on_reply` instead of ending the process.
+#[cfg(test)]
+fn reply(terminate: bool) {
+    REPLIES.with_borrow_mut(|on_reply| on_reply.as_mut().map(|f| f(terminate)));
+}
 
-    fn ask_appkit_to_terminate(delegate: *mut AnyObject) -> usize {
-        unsafe {
-            msg_send![delegate, applicationShouldTerminate: std::ptr::null_mut::<AnyObject>()]
-        }
+#[cfg(test)]
+pub fn on_reply(f: impl FnMut(bool) + 'static) {
+    REPLIES.set(Some(Box::new(f)));
+}
+
+/// Asks gpui's real app delegate whether to terminate, as AppKit does for the
+/// Dock's Quit or a logout, and returns its `NSApplicationTerminateReply`.
+#[cfg(test)]
+pub fn appkit_asks_to_terminate() -> usize {
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(install);
+    unsafe {
+        let delegate: *mut AnyObject = msg_send![class!(GPUIApplicationDelegate), new];
+        msg_send![delegate, applicationShouldTerminate: std::ptr::null_mut::<AnyObject>()]
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
 
     #[test]
     fn appkit_quit_waits_for_the_unsaved_changes_prompt() {
-        let mut requests = install();
-        let delegate: *mut AnyObject = unsafe { msg_send![class!(GPUIApplicationDelegate), new] };
+        let mut requests = requests();
 
-        assert_eq!(ask_appkit_to_terminate(delegate), NS_TERMINATE_LATER);
+        assert_eq!(appkit_asks_to_terminate(), TERMINATE_LATER);
         assert_eq!(requests.try_recv().ok(), Some(()), "Tern was asked to quit");
         assert_eq!(
-            ask_appkit_to_terminate(delegate),
-            NS_TERMINATE_LATER,
+            appkit_asks_to_terminate(),
+            TERMINATE_LATER,
             "still waiting while the prompt is up"
         );
+    }
+
+    #[test]
+    fn appkit_quit_goes_ahead_when_nothing_listens() {
+        drop(requests());
+        assert_eq!(appkit_asks_to_terminate(), TERMINATE_NOW);
     }
 }

@@ -17,8 +17,10 @@ gpui = { version = "0.2.2", features = ["runtime_shaders"] }
 ropey = "1.6"
 pulldown-cmark = { version = "0.13", default-features = false }
 unicode-segmentation = "1.12"
+libc = "0.2"
 anyhow = "1"
 futures = "0.3"
+log = "0.4"
 url = "2"
 objc2 = "0.6"
 env_logger = { version = "0.11", default-features = false, features = ["auto-color", "humantime"] }
