@@ -691,8 +691,8 @@ fn same_inode(_: &Path, _: &Path) -> bool {
 /// file no longer matches `disk`, checked just before the file is replaced or
 /// overwritten. Each write to the file updates `disk` from the open handle,
 /// since a stat of the path could see another app's later write. The stamp is
-/// taken after the rename because FAT32 and exFAT give an empty file a new
-/// inode number when it is renamed.
+/// taken last because FAT32 and exFAT give an empty file a new inode number
+/// when it is renamed or its hidden flag is set.
 fn write_file(
     path: &Path,
     buffer: &Buffer,
@@ -717,9 +717,9 @@ fn write_file(
     let Some(meta) = &original else {
         temp.file.sync_all()?;
         temp.rename_to(&target)?;
-        *disk = temp.file.metadata().ok().map(|meta| DiskStamp::of(&meta));
         #[cfg(target_os = "macos")]
         macos::set_acl(inherited_acl, &temp.file, &target);
+        *disk = temp.file.metadata().ok().map(|meta| DiskStamp::of(&meta));
         return Ok(());
     };
     if has_other_hard_links(meta) {
@@ -734,9 +734,9 @@ fn write_file(
     temp.file.sync_all()?;
     ensure_unchanged(&target, expected)?;
     temp.rename_to(&target)?;
-    *disk = temp.file.metadata().ok().map(|meta| DiskStamp::of(&meta));
     #[cfg(target_os = "macos")]
     macos::copy_flags_and_acl(meta, acl, &temp.file, &target);
+    *disk = temp.file.metadata().ok().map(|meta| DiskStamp::of(&meta));
     Ok(())
 }
 
@@ -2559,23 +2559,30 @@ mod tests {
             let Some(volume) = volume_or_skip(&dir, format, TEST) else {
                 continue;
             };
-            let path = volume.0.join("new.md");
-            let save = |d: &mut Document, step: &str| {
-                d.save()
-                    .unwrap_or_else(|err| panic!("{name}, {step}: {err:?}"));
-            };
+            // These volumes report every dot-file as hidden.
+            for file in ["new.md", ".new.md"] {
+                let path = volume.0.join(file);
+                let save = |d: &mut Document, step: &str| {
+                    d.save()
+                        .unwrap_or_else(|err| panic!("{name} {file}, {step}: {err:?}"));
+                };
 
-            let mut d = Document::new();
-            d.save_as(&path).unwrap();
-            d.insert("typed\n");
-            save(&mut d, "save after save_as of an empty file");
-            d.select_all();
-            d.backspace();
-            save(&mut d, "save of empty text");
-            d.insert("again\n");
-            save(&mut d, "save after saving empty text");
+                let mut d = Document::new();
+                d.save_as(&path).unwrap();
+                d.insert("typed\n");
+                save(&mut d, "save after save_as of an empty file");
+                d.select_all();
+                d.backspace();
+                save(&mut d, "save of empty text");
+                d.insert("again\n");
+                save(&mut d, "save after saving empty text");
 
-            assert_eq!(fs::read_to_string(&path).unwrap(), "again\n", "{name}");
+                assert_eq!(
+                    fs::read_to_string(&path).unwrap(),
+                    "again\n",
+                    "{name} {file}"
+                );
+            }
         }
     }
 
