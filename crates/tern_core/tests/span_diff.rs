@@ -51,6 +51,7 @@ const FRAGMENTS: &[&str] = &[
     "[the reference manual]\n",
     "[the reference manual]: https://example.com\n",
     "[the reference manual][] and ![alt][the reference manual]\n",
+    "[][the reference manual] and ![][the reference manual]\n",
     "> [quoted]: /def 'title'\n",
     "Use \\*lit\\* 1\\. \\\\ AT&amp;T &copy; <https://x.y> <me@x.y> <a:b>\n",
     "Hard break\\\n",
@@ -480,7 +481,7 @@ fn analyze_spans_differ_from_head_only_where_intended() {
     let mut examples = Vec::new();
     for text in documents(FRAGMENTS.to_vec()) {
         docs += 1;
-        let fronted = format!("---\ntitle: x\n---\n{text}");
+        let fronted = format!("---\ntitle: {}\n---\n{text}", "x".repeat(docs % 37 + 1));
         assert_front_matter_then_body_alone(&fronted, front_matter(&fronted).unwrap());
         if let Some(range) = front_matter(&text) {
             front += 1;

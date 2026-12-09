@@ -126,7 +126,8 @@ pub struct Structure {
     /// Start offsets of thematic breaks at any depth, sorted.
     pub rules: Vec<usize>,
     /// Offsets inside lines that are pure markup with nothing to show:
-    /// setext underlines and the fences of code blocks that have a body.
+    /// setext underlines, the fences of code blocks that have a body,
+    /// and front matter fences.
     /// Sorted.
     pub collapsed: Vec<usize>,
     pub tables: Vec<Table>,

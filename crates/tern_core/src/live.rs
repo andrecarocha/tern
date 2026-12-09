@@ -23,8 +23,8 @@ pub struct Replace {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LineKind {
     Text,
-    /// Pure markup with nothing to show: fences of non-empty code blocks
-    /// and setext underlines.
+    /// Pure markup with nothing to show: fences of non-empty code blocks,
+    /// setext underlines and front matter fences.
     Collapsed,
     /// A thematic break, drawn as a horizontal line.
     Rule,
