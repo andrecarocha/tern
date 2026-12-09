@@ -21,7 +21,8 @@ issue if you want to discuss priorities.
 
 ## v0.2: Writing experience
 
-- [ ] Find and replace (⌘F / ⌥⌘F)
+- [x] Find (⌘F, ⌘G, ⇧⌘G)
+- [ ] Replace (⌥⌘F)
 - [x] Hide markup when the cursor is not on the line (Typora-style "live preview")
 - [ ] Inline image previews
 - [ ] Fenced code block syntax highlighting (tree-sitter)

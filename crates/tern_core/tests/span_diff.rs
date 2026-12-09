@@ -20,13 +20,17 @@
 //! Documents that open with front matter are skipped and counted: HEAD
 //! had no front matter, so the whole document parses differently.
 //!
+//! The outline and word count must equal HEAD's with two deliberate
+//! differences: both read only the text after any front matter, and a line
+//! break inside a heading adds a space to its title.
+//!
 //! This test shares `analyze`'s reading of event ranges; `shown_oracle.rs`
 //! checks the Formatted view against pulldown's strings independently.
 
 use std::ops::Range;
 
 use pulldown_cmark::{CodeBlockKind, Event, LinkType, Parser, Tag};
-use tern_core::markdown::{Style, analyze, front_matter};
+use tern_core::markdown::{Style, analyze, front_matter, stats};
 
 #[allow(dead_code)]
 #[path = "head/markdown.rs"]
@@ -96,6 +100,23 @@ const FRAGMENTS: &[&str] = &[
     "\n",
     "\n",
     "\n",
+];
+
+const HEADINGS: &[&str] = &[
+    "# Title with `code`, *em* and **strong**\n",
+    "## [link](https://x.y) &amp; ![img](a.png) <b>html</b> <https://x.y>\n",
+    "### Closing hashes ###\n",
+    "#\n",
+    "#### \\# escaped [^1] &copy; [the reference manual]\n",
+    "> # Quoted heading\n",
+    "- ## Heading in a list item\n",
+    "Two line\nsetext title\n===\n",
+    "###### Six\n",
+    "####### Seven is a paragraph\n",
+    "  ## Indented\n",
+    "#\tTab heading\n",
+    "Trailing spaces   \n---\n",
+    "# Emoji 👍🏽 and 中文 ~~del~~\n",
 ];
 
 fn bytes_styles(
@@ -236,8 +257,7 @@ struct Counts {
     heading_off: usize,
 }
 
-#[test]
-fn analyze_spans_differ_from_head_only_where_intended() {
+fn documents(fragments: Vec<&'static str>) -> impl Iterator<Item = String> {
     let mut seed: u64 = 0x5eed_1234_abcd_0001;
     let mut next = move || {
         seed ^= seed << 13;
@@ -245,15 +265,150 @@ fn analyze_spans_differ_from_head_only_where_intended() {
         seed ^= seed << 17;
         seed
     };
+    (0..5000).map(move |_| {
+        let n = 2 + next() % 10;
+        (0..n)
+            .map(|_| fragments[(next() % fragments.len() as u64) as usize])
+            .collect()
+    })
+}
+
+const FIXTURE: &str = r#"# Live preview fixture
+
+Some **bold**, *italic*, `code`, ~~strike~~ and a [link](https://example.com).
+
+- bullet one
+- bullet **two**
+  - nested bullet
+1. first
+2. second
+
+- [ ] open task
+- [x] done task
+
+> A quoted line with *emphasis*
+> and a second line.
+
+---
+
+Setext heading
+--------------
+
+| Left | Center | Right |
+|:-----|:------:|------:|
+| a | **bold** | 1 |
+| longer cell text | `code` | 12345 |
+
+```rust
+fn main() {}
+```
+
+end
+"#;
+
+/// The line breaks pulldown reports inside each heading of `body`.
+fn heading_breaks(body: &str) -> Vec<usize> {
+    let mut breaks = Vec::new();
+    let mut open = false;
+    for event in Parser::new_ext(body, tern_options()) {
+        match event {
+            Event::Start(Tag::Heading { .. }) => {
+                open = true;
+                breaks.push(0);
+            }
+            Event::End(pulldown_cmark::TagEnd::Heading(_)) => open = false,
+            Event::SoftBreak | Event::HardBreak if open => *breaks.last_mut().unwrap() += 1,
+            _ => {}
+        }
+    }
+    breaks
+}
+
+/// Whether deleting exactly `spaces` spaces from `title` gives `head`.
+fn adds_spaces(title: &str, head: &str, spaces: usize) -> bool {
+    let mut head = head.chars().peekable();
+    let mut skipped = 0;
+    for c in title.chars() {
+        if head.peek() == Some(&c) {
+            head.next();
+        } else if c == ' ' {
+            skipped += 1;
+        } else {
+            return false;
+        }
+    }
+    head.next().is_none() && skipped == spaces
+}
+
+/// Checks the outline and word count against HEAD's, returning the number
+/// of headings and whether a line break added a space to a title.
+fn assert_outline_and_words_equal_head(text: &str) -> (usize, bool) {
+    let start = front_matter(text).map_or(0, |f| f.end);
+    let body = &text[start..];
+    let headings = analyze(text).1.headings;
+    let expected = head::outline(body);
+    let breaks = heading_breaks(body);
+    assert_eq!(headings.len(), expected.len(), "{text:?}");
+    assert_eq!(breaks.len(), expected.len(), "{text:?}");
+    for ((got, want), &spaces) in headings.iter().zip(&expected).zip(&breaks) {
+        assert_eq!(
+            (got.level, got.offset),
+            (want.level, start + want.offset),
+            "{text:?}"
+        );
+        assert!(
+            adds_spaces(&got.title, &want.title, spaces),
+            "{:?} from {:?} with {spaces} breaks in {text:?}",
+            got.title,
+            want.title
+        );
+    }
+    let (words, expected_words) = (stats(text), head::stats(body));
+    assert_eq!(words.words, expected_words.words, "{text:?}");
+    assert_eq!(words.reading_minutes(), expected_words.reading_minutes());
+    (expected.len(), breaks.iter().any(|&b| b > 0))
+}
+
+#[test]
+fn analyze_headings_and_stats_equal_head() {
+    let documents: Vec<String> = documents([FRAGMENTS, HEADINGS].concat()).collect();
+    let (mut with_headings, mut with_breaks, mut with_front) = (0, 0, 0);
+    for text in &documents {
+        let (headings, breaks) = assert_outline_and_words_equal_head(text);
+        with_headings += usize::from(headings > 0);
+        with_breaks += usize::from(breaks);
+        with_front += usize::from(front_matter(text).is_some_and(|f| f.end < text.len()));
+    }
+    assert!(
+        with_headings > 2500,
+        "{with_headings} documents have headings"
+    );
+    assert!(with_breaks > 100, "{with_breaks} titles span lines");
+    assert!(
+        with_front > 5,
+        "{with_front} documents open with front matter"
+    );
+    assert_eq!(assert_outline_and_words_equal_head(FIXTURE).0, 2);
+    let large: String = "---\ntitle: Large # not a heading\nwords: one two three\n---\n"
+        .chars()
+        .chain(HEADINGS.iter().cycle().take(10_000).flat_map(|heading| {
+            format!("{heading}\nSome *prose* with `code` and a [link](u).\n\n")
+                .chars()
+                .collect::<Vec<_>>()
+        }))
+        .collect();
+    assert!(large.len() > 500_000);
+    assert!(front_matter(&large).is_some());
+    assert!(assert_outline_and_words_equal_head(&large).0 > 5000);
+}
+
+#[test]
+fn analyze_spans_differ_from_head_only_where_intended() {
     let (mut docs, mut changed_docs, mut front) = (0, 0, 0);
     let mut counts = Counts::default();
     let mut unexpected = Vec::new();
     let mut examples = Vec::new();
-    for _ in 0..5000 {
-        let n = 2 + next() % 10;
-        let text: String = (0..n)
-            .map(|_| FRAGMENTS[(next() % FRAGMENTS.len() as u64) as usize])
-            .collect();
+    for text in documents(FRAGMENTS.to_vec()) {
         docs += 1;
         if front_matter(&text).is_some() {
             front += 1;

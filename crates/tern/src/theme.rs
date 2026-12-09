@@ -9,6 +9,8 @@ pub struct Theme {
     pub border: Hsla,
     pub text: Hsla,
     pub text_muted: Hsla,
+    /// Secondary copy that must stay readable, such as the find count.
+    pub text_secondary: Hsla,
     pub syntax: Hsla,
     pub heading: Hsla,
     pub accent: Hsla,
@@ -21,6 +23,11 @@ pub struct Theme {
     pub cursor: Hsla,
     pub selection: Hsla,
     pub hover: Hsla,
+    /// Background of every find match.
+    pub find_match: Hsla,
+    /// Background and text of the selected find match.
+    pub find_current: Hsla,
+    pub find_current_text: Hsla,
 }
 
 /// Typography shared by the editor and chrome.
@@ -63,6 +70,7 @@ impl Theme {
             border: rgb(0x2c2c2e).into(),
             text: rgb(0xe6e6e8).into(),
             text_muted: rgb(0x8e8e93).into(),
+            text_secondary: rgb(0x98989d).into(),
             syntax: rgb(0x5a5a60).into(),
             heading: rgb(0xffffff).into(),
             accent: rgb(0x6aa9ff).into(),
@@ -74,6 +82,9 @@ impl Theme {
             cursor: rgb(0x6aa9ff).into(),
             selection: gpui::rgba(0x3a6bd455).into(),
             hover: gpui::rgba(0xffffff10).into(),
+            find_match: gpui::rgba(0xffd60a42).into(),
+            find_current: rgb(0xffd60a).into(),
+            find_current_text: rgb(0x1c1c1e).into(),
         }
     }
 
@@ -84,6 +95,7 @@ impl Theme {
             border: rgb(0xe4e4e1).into(),
             text: rgb(0x2b2b2e).into(),
             text_muted: rgb(0x86868b).into(),
+            text_secondary: rgb(0x6e6e73).into(),
             syntax: rgb(0xb8b8bc).into(),
             heading: rgb(0x111113).into(),
             accent: rgb(0x0a66d8).into(),
@@ -95,6 +107,9 @@ impl Theme {
             cursor: rgb(0x0a66d8).into(),
             selection: gpui::rgba(0x0a66d833).into(),
             hover: gpui::rgba(0x0000000a).into(),
+            find_match: gpui::rgba(0xffcc0059).into(),
+            find_current: rgb(0xffcc00).into(),
+            find_current_text: rgb(0x1d1d1f).into(),
         }
     }
 }

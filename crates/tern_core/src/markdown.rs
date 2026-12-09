@@ -132,6 +132,8 @@ pub struct Structure {
     pub tables: Vec<Table>,
     /// Character references pulldown-cmark decodes, sorted.
     pub entities: Vec<Entity>,
+    /// Headings in document order, for the outline.
+    pub headings: Vec<OutlineItem>,
 }
 
 /// A character reference such as `&copy;` and the text it stands for.
@@ -164,6 +166,7 @@ pub fn analyze(text: &str) -> (Vec<Span>, Structure) {
     let mut content: Vec<Range<usize>> = Vec::new();
     // The open fenced block's range and its body so far.
     let mut fence: Option<(Range<usize>, Range<usize>)> = None;
+    let mut heading: Option<OutlineItem> = None;
     let mut layers: Vec<(Range<usize>, Style)> = Vec::new();
     let mut push = |range: Range<usize>, style: Style| {
         if !range.is_empty() && range.end <= text.len() {
@@ -270,6 +273,20 @@ pub fn analyze(text: &str) -> (Vec<Span>, Structure) {
                 body.end = range.end;
             }
         }
+        match &event {
+            Event::Text(t) | Event::Code(t) => {
+                if let Some(heading) = &mut heading {
+                    heading.title.push_str(t);
+                }
+            }
+            Event::SoftBreak | Event::HardBreak => {
+                if let Some(heading) = &mut heading {
+                    heading.title.push(' ');
+                }
+            }
+            Event::End(TagEnd::Heading(_)) => structure.headings.extend(heading.take()),
+            _ => {}
+        }
         if let Some(builder) = &mut table
             && builder.push(&event, range.clone())
             && let Some(done) = table.take()
@@ -280,6 +297,11 @@ pub fn analyze(text: &str) -> (Vec<Span>, Structure) {
             Event::Start(Tag::Table(align)) => table = Some(TableBuilder::new(&align, range)),
             Event::Start(Tag::Heading { level, .. }) => {
                 let lvl = heading_level(level);
+                heading = Some(OutlineItem {
+                    level: lvl,
+                    title: String::new(),
+                    offset: range.start,
+                });
                 push(
                     range.clone(),
                     Style {
@@ -852,44 +874,12 @@ pub struct OutlineItem {
 
 /// Headings in document order, for the sidebar outline.
 pub fn outline(text: &str) -> Vec<OutlineItem> {
-    let mut items = Vec::new();
-    let mut current: Option<OutlineItem> = None;
-    let body = front_matter(text).map_or(0, |f| f.end);
-    for (event, range) in Parser::new_ext(&text[body..], options()).into_offset_iter() {
-        match event {
-            Event::Start(Tag::Heading { level, .. }) => {
-                current = Some(OutlineItem {
-                    level: heading_level(level),
-                    title: String::new(),
-                    offset: body + range.start,
-                });
-            }
-            Event::SoftBreak | Event::HardBreak => {
-                if let Some(item) = current.as_mut() {
-                    item.title.push(' ');
-                }
-            }
-            Event::Text(t) | Event::Code(t) => {
-                if let Some(item) = current.as_mut() {
-                    item.title.push_str(&t);
-                }
-            }
-            Event::End(TagEnd::Heading(_)) => {
-                if let Some(item) = current.take() {
-                    items.push(item);
-                }
-            }
-            _ => {}
-        }
-    }
-    items
+    analyze(text).1.headings
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Stats {
     pub words: usize,
-    pub chars: usize,
-    pub lines: usize,
 }
 
 impl Stats {
@@ -904,8 +894,6 @@ pub fn stats(text: &str) -> Stats {
     let body = front_matter(text).map_or(0, |f| f.end);
     Stats {
         words: text[body..].unicode_words().count(),
-        chars: text.chars().count(),
-        lines: text.lines().count().max(1),
     }
 }
 
@@ -1301,7 +1289,10 @@ mod tests {
     #[test]
     fn word_stats() {
         let s = stats("Hello, world! It's fast.");
-        assert_eq!(s.words, 4);
+        assert_eq!(s, Stats { words: 4 });
         assert_eq!(s.reading_minutes(), 1);
+        assert_eq!(stats("").reading_minutes(), 1);
+        assert_eq!(Stats { words: 238 }.reading_minutes(), 1);
+        assert_eq!(Stats { words: 239 }.reading_minutes(), 2);
     }
 }

@@ -7,7 +7,7 @@
 use std::ops::Range;
 
 use ropey::Rope;
-use unicode_segmentation::UnicodeSegmentation;
+use unicode_segmentation::{GraphemeCursor, GraphemeIncomplete, UnicodeSegmentation};
 
 #[derive(Clone, Default, Debug)]
 pub struct Buffer {
@@ -115,6 +115,29 @@ impl Buffer {
         let utf16 = utf16.min(self.rope.len_utf16_cu());
         let char_ix = self.rope.utf16_cu_to_char(utf16);
         self.rope.char_to_byte(char_ix)
+    }
+
+    /// Whether `offset` falls between two grapheme clusters. An offset inside
+    /// a char, or past the end, is not a boundary.
+    pub fn is_grapheme_boundary(&self, offset: usize) -> bool {
+        if offset > self.len() {
+            return false;
+        }
+        let (chunk, start, _, _) = self.rope.chunk_at_byte(offset);
+        if !chunk.is_char_boundary(offset - start) {
+            return false;
+        }
+        let mut cursor = GraphemeCursor::new(offset, self.len(), true);
+        loop {
+            match cursor.is_boundary(chunk, start) {
+                Ok(boundary) => return boundary,
+                Err(GraphemeIncomplete::PreContext(end)) => {
+                    let (chunk, start, _, _) = self.rope.chunk_at_byte(end - 1);
+                    cursor.provide_context(chunk, start);
+                }
+                Err(_) => unreachable!("the cursor's chunk holds the offset"),
+            }
+        }
     }
 
     /// Offset of the previous grapheme boundary (never crosses into the
@@ -237,6 +260,25 @@ mod tests {
         let after_emoji = b.next_grapheme(after_a);
         assert_eq!(&b.text()[after_emoji..], "b");
         assert_eq!(b.prev_grapheme(after_emoji), after_a);
+    }
+
+    #[test]
+    fn grapheme_boundaries_agree_with_the_whole_text_across_chunks() {
+        let text = "cafe\u{301} 👍🏽 🇺🇸🇸🇪 👨\u{200d}👩\u{200d}👧 a\r\nb ".repeat(300);
+        let b = Buffer::from(text.as_str());
+        assert!(b.rope().chunks().count() > 10, "the text spans many chunks");
+        let boundaries: Vec<usize> = text
+            .grapheme_indices(true)
+            .map(|(ix, _)| ix)
+            .chain([text.len()])
+            .collect();
+        for offset in 0..=text.len() + 1 {
+            assert_eq!(
+                b.is_grapheme_boundary(offset),
+                boundaries.binary_search(&offset).is_ok(),
+                "offset {offset}"
+            );
+        }
     }
 
     #[test]

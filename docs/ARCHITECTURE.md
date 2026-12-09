@@ -10,6 +10,7 @@ those goals.
 ┌─────────────────────────────── tern (app) ───────────────────────────────┐
 │ main.rs       app startup, menus, keybindings, opening windows           │
 │ workspace.rs  one window: titlebar, outline sidebar, status bar, saving  │
+│ find_bar.rs   find bar: query field (with IME), count, step buttons      │
 │ editor.rs     Editor view + EditorElement (layout, paint, input, IME)    │
 │               and the Formatted live preview (hidden markup, tables)     │
 │ theme.rs      colors and typography, following system light/dark        │
@@ -19,10 +20,11 @@ those goals.
 │ buffer.rs     rope-backed text addressed by UTF-8 byte offsets           │
 │ document.rs   buffer + selection + history + path; all editing commands  │
 │ history.rs    undo/redo transactions with typing coalescing              │
-│ markdown.rs   highlight spans + block structure from one parse, outline, │
-│               word stats (pulldown-cmark)                                │
+│ markdown.rs   highlight spans, block structure and outline headings from │
+│               one parse (pulldown-cmark); word stats                     │
 │ table.rs      GFM tables as rows of styled cells                         │
 │ live.rs       Formatted-mode policy: per-line hidden markup, table rows  │
+│ search.rs     case-insensitive find over the rope, next/previous match   │
 └──────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -57,12 +59,16 @@ explicitly ends the current step.
 
 1. **Prepaint (layout).**
    - Re-highlight if the document version changed. `markdown::analyze` runs
-     pulldown-cmark over the text once, flattens nested elements into
+     pulldown-cmark once over the text after any leading YAML front
+     matter, which it draws as one quiet block, flattens nested elements into
      contiguous, non-overlapping styled spans, and records the block
      structure the Formatted view needs (top-level block ranges, rules,
-     collapsible fences, tables, decoded entities). In Formatted mode, `live::Live` turns that
+     collapsible fences, tables, decoded entities) and the headings the
+     outline sidebar lists. In Formatted mode, `live::Live` turns that
      into a plan per visible line only, so an edit costs one parse in either
-     mode.
+     mode. The editor usually runs this step earlier, right after an edit
+     and before it reports the change, so the sidebar the workspace renders
+     next already shows the new headings.
    - Using the cached per-line heights, find the first visible line, then
      shape lines (with soft wrap) until the viewport is full. Each line's
      spans become GPUI `TextRun`s: font, weight, color, background,
@@ -78,8 +84,11 @@ explicitly ends the current step.
      removed elsewhere still re-measures the table. A wrap-width change keeps the
      natural widths and only refits them to the text column.
 2. **Paint.** Draw block decorations (code-block bands, quote bars), then the
-   selection rectangles, then the text, then the caret. Register the element
-   as the window's input handler so IME composition works.
+   selection rectangles and find highlights, then the text, then the caret.
+   Register the element as the window's input handler so IME composition
+   works. Find highlights are placed only for matches on the wrapped rows in
+   view, in one walk over each line's glyphs. Painting the text walks them
+   too, so thousands of matches on a long line add little to a frame.
 
 GPUI keeps a frame-to-frame cache of shaped lines, so a line whose text and
 style haven't changed is not reshaped.
@@ -92,7 +101,8 @@ reflowed layout again.
 
 `tests/live_bench.rs` (ignored, run in release) times `analyze` against a
 frozen copy of the initial commit's `highlight`, the lazy line plans, and the
-table cache key.
+table cache key. `find_highlights_bench` in `editor.rs` (ignored, run in
+release) times find highlights on a 200 KB line.
 
 ### Known performance limits (and the plan)
 
@@ -135,6 +145,24 @@ table cache key.
 
 ## Threading
 
-Everything runs on the main thread today, and that's fine at current sizes.
-Highlighting and outline building are pure functions of the text, so they can
-move to GPUI's background executor once large files make it worthwhile.
+Find runs its search on GPUI's background executor, on a clone of the rope
+(cheap, because ropes share their chunks). While a search runs, the last
+results keep drawing the highlights and the count, so neither flickers as the
+query or the document changes. A search that lands after an edit, before the
+next frame starts a new one, is kept for drawing in the same way. A find step
+only uses results for the current query and document version, and is dropped
+if the user edits, moves the selection or changes focus before they land. A
+newer search drops the older one's task; a scan already running finishes on
+its thread and its result is discarded.
+
+The word count of documents of 256 KB or more also runs on the background
+executor. Counting words costs about as much as the parse, so for those the
+workspace counts a rope snapshot right away when the file opens, then each
+time typing pauses for 150 ms. At most one count runs at a time, and the
+status bar shows a result whenever it is newer than the one on screen. Every
+word count leaves out leading front matter, as the outline does. Find searches
+the whole text, front matter included.
+
+Everything else runs on the main thread, including the one parse per edit.
+The parse is a pure function of the text, so it can move to the background
+executor too once large files make it worthwhile.
