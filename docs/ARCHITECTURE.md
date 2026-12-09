@@ -24,6 +24,7 @@ those goals.
 │               one parse (pulldown-cmark); word stats                     │
 │ table.rs      GFM tables as rows of styled cells                         │
 │ live.rs       Formatted-mode policy: per-line hidden markup, table rows  │
+│ recovery.rs   snapshots of unsaved documents for crash recovery          │
 │ search.rs     case-insensitive find over the rope, next/previous match   │
 └──────────────────────────────────────────────────────────────────────────┘
 ```
@@ -117,7 +118,10 @@ release) times find highlights on a 200 KB line.
 
 - **Opening.** Every path, whether from the command line, ⌘O, or Finder, goes
   through `open_paths`, which calls `open_window` for each one. `open_window`
-  activates an existing window for the same file (compared by canonical path)
+  activates an existing window for the same file (compared by `FileKey`: the
+  canonical path, one per file on APFS and HFS+, or for a missing file its
+  folder's canonical path and its name folded the way the volume compares
+  names)
   instead of opening a duplicate. Finder sends files as
   `application:openURLs:`. AppKit delivers the launch documents before
   `applicationDidFinishLaunching:`, which is when GPUI runs the `run` closure,
@@ -141,7 +145,57 @@ release) times find highlights on a 200 KB line.
   update, so no edit can land between them. Any Cancel aborts the whole quit.
 - **Known gap.** GPUI doesn't implement `applicationShouldTerminate:`, so a
   quit that AppKit starts itself (Dock menu Quit, logging out) skips the
-  prompt.
+  prompt. The quit flush below still keeps the unsaved text, even if the
+  recovery folder was deleted.
+- **Crash recovery.** Each window owns a `RecoverySlot` in the recovery
+  folder (`~/Library/Application Support/Tern/Recovery`, or
+  `TERN_RECOVERY_DIR`). About 2 s after an edit, the window clones its rope
+  (O(1)) and writes a snapshot on the background executor. Later keystrokes
+  don't restart that timer, so steady typing is still covered. Each window
+  also writes synchronously from `on_app_quit`, which runs before gpui drops
+  the windows. A successful save discards the snapshot. Don't Save discards
+  it only when it takes effect: when the window closes, or at the end of
+  `settle_unsaved` just before the quit, so a cancelled ⌘Q keeps every
+  window covered. Each slot keeps a floor, the highest version written or
+  discarded, and a write lands only above it. The rename and the unlink take
+  the same lock, so a background write that finishes late can never bring
+  back text the user saved or discarded. At launch, `reopen` shows every
+  snapshot in a dirty window before the launch paths open, so opening a
+  recovered file activates its recovered window. One alert follows.
+  Each snapshot of a file's window records the document's base: the stamp
+  the save check keeps from the last open or save (modification time,
+  length, device and inode), not the file as the snapshot finds it. A
+  change another app made before the crash therefore can't pass for the
+  document's own file. A file that is missing when the snapshot is written is
+  recorded as missing, since a save would write it again without asking. At
+  launch the window binds only if the file still matches that base, ignoring
+  the device number, which can change across a restart, or is still missing.
+  A bound window takes the file's current stamp as its base, so a later
+  outside change still prompts at ⌘S. Otherwise it opens unbound as "name
+  (recovered)", and saving it asks for a new path. When several crashed Terns
+  left snapshots of one file, only the newest snapshot whose file is unchanged
+  binds to it, and the others open as copies too. It is picked among the
+  snapshots this launch takes and those another Tern launching at the same
+  moment took first. One left on disk after an error doesn't count. Each
+  running Tern is a session: its files are named after it, and it holds an
+  `flock` on `.<session>.lock` until it exits or dies. Launch takes only the
+  files of sessions whose lock is free, so a second Tern on the same folder
+  leaves a running one's snapshots alone. Launch checks with a shared lock, so
+  two launches checking one session at once don't mistake each other's check
+  for a running Tern. On a file system without `flock` (some network mounts),
+  every other session counts as gone, as on non-Unix systems. If the folder is
+  deleted while Tern runs, the next snapshot write finds its lock file gone or
+  replaced, makes the folder again, locks again, and writes every window's
+  snapshot again, edited since or not. A write that has nothing new to save
+  checks too, so the quit flush puts every snapshot back even when no window
+  was edited after the folder went. A session that never wrote makes no
+  folder. A snapshot that launch can't read, lock or move, or whose session's
+  lock file can't be opened, is logged and left for a later launch, and the
+  others still open. The launch alert says how many were left. If listing the
+  folder fails partway, the files it didn't reach stay for a later launch and
+  the alert says so. If launch can't list the folder at all, it opens no
+  snapshots and its alert says it couldn't read the folder. The snapshots stay
+  for a later launch. The folder is 0700 and its files 0600.
 
 ## Threading
 
@@ -163,6 +217,7 @@ status bar shows a result whenever it is newer than the one on screen. Every
 word count leaves out leading front matter, as the outline does. Find searches
 the whole text, front matter included.
 
-Everything else runs on the main thread, including the one parse per edit.
+Recovery snapshot writes run on the background executor too. Everything else
+runs on the main thread, including the one parse per edit.
 The parse is a pure function of the text, so it can move to the background
 executor too once large files make it worthwhile.

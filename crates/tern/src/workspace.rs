@@ -2,15 +2,16 @@
 //! status bar.
 
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use gpui::{
     App, Context, Div, Entity, FocusHandle, Focusable, PromptButton, PromptLevel, Stateful,
     Subscription, Task, Window, div, prelude::*, px, uniform_list,
 };
-use tern_core::SaveError;
 use tern_core::markdown::{self, Stats};
+use tern_core::{Document, Draft, RecoverySlot, SaveError};
 
 use crate::editor::{Editor, EditorEvent, FindStep, ViewMode};
 use crate::find_bar::FindBar;
@@ -22,6 +23,8 @@ use crate::{
 
 const TITLEBAR_HEIGHT: f32 = 38.;
 const SIDEBAR_WIDTH: f32 = 232.;
+/// How long an unsaved edit can go without a recovery snapshot.
+const AUTOSAVE_DELAY: Duration = Duration::from_secs(2);
 const SYNC_COUNT_LIMIT: usize = 256 * 1024;
 const COUNT_PAUSE: Duration = Duration::from_millis(150);
 
@@ -61,6 +64,8 @@ pub struct Workspace {
     /// A save-changes prompt is showing; further close requests are refused
     /// instead of stacking a second sheet.
     close_prompt_open: bool,
+    recovery: Option<RecoverySlot>,
+    autosave: Option<Task<()>>,
     /// The overwrite alert is showing; saves and close requests are refused
     /// instead of stacking a second sheet.
     overwrite_prompt_open: bool,
@@ -68,7 +73,12 @@ pub struct Workspace {
 }
 
 impl Workspace {
-    pub fn new(document: tern_core::Document, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        document: Document,
+        recovery: Option<RecoverySlot>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let theme = Theme::for_appearance(window.appearance());
         let editor = cx.new(|cx| Editor::new(document, theme.clone(), window, cx));
         let find_bar = cx.new(|cx| FindBar::new(editor.clone(), theme.clone(), cx));
@@ -77,8 +87,17 @@ impl Workspace {
             cx.subscribe_in(&editor, window, |this, _, event, window, cx| match event {
                 EditorEvent::Changed => {
                     this.refresh(window, cx);
+                    this.arm_autosave(cx);
                     cx.notify();
                 }
+            }),
+            // Synchronous on purpose: gpui gives async quit work only 100 ms,
+            // and drops every window right after the quit observers return.
+            cx.on_app_quit(|this, cx| {
+                if let Some(Err(err)) = this.capture(cx).map(Draft::write) {
+                    log::error!("couldn't save a recovery snapshot: {err}");
+                }
+                async {}
             }),
             cx.observe_window_appearance(window, |this, window, cx| {
                 this.theme = Theme::for_appearance(window.appearance());
@@ -107,6 +126,8 @@ impl Workspace {
             count_after_pause: Task::ready(()),
             counting: None,
             close_prompt_open: false,
+            recovery,
+            autosave: None,
             overwrite_prompt_open: false,
             _subscriptions: subscriptions,
         };
@@ -180,6 +201,49 @@ impl Workspace {
         });
     }
 
+    /// Snapshot unsaved text within `AUTOSAVE_DELAY` of an edit. Later edits
+    /// don't restart the timer, so steady typing still snapshots every delay.
+    fn arm_autosave(&mut self, cx: &mut Context<Self>) {
+        if self.recovery.is_none()
+            || self.autosave.is_some()
+            || !self.editor.read(cx).document().is_dirty()
+        {
+            return;
+        }
+        self.autosave = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(AUTOSAVE_DELAY).await;
+            this.update(cx, |this, cx| {
+                this.autosave = None;
+                if let Some(draft) = this.capture(cx) {
+                    cx.background_spawn(async move {
+                        if let Err(err) = draft.write() {
+                            report_autosave_error(err);
+                        }
+                    })
+                    .detach();
+                }
+            })
+            .ok();
+        }));
+    }
+
+    fn capture(&self, cx: &App) -> Option<Draft> {
+        self.recovery
+            .as_ref()?
+            .capture(self.editor.read(cx).document())
+    }
+
+    /// The text through `through_version` no longer needs recovering.
+    pub fn forget_snapshot(&self, through_version: u64) {
+        if let Some(Err(err)) = self
+            .recovery
+            .as_ref()
+            .map(|slot| slot.discard(through_version))
+        {
+            log::error!("couldn't remove a recovery snapshot: {err}");
+        }
+    }
+
     fn save(&mut self, _: &Save, window: &mut Window, cx: &mut Context<Self>) {
         self.save_document(false, window, cx).detach();
     }
@@ -199,9 +263,7 @@ impl Workspace {
             return Task::ready(false);
         }
         let doc = self.editor.read(cx).document();
-        let existing = doc.path().map(|p| p.to_path_buf());
-
-        if let (Some(_), false) = (&existing, force_prompt) {
+        if doc.path().is_some() && !force_prompt {
             let result = match self.editor.update(cx, |e, _| e.document_mut().save()) {
                 Err(SaveError::ChangedOnDisk) => return self.confirm_overwrite(window, cx),
                 Err(SaveError::Io(err)) => Err(err),
@@ -212,6 +274,7 @@ impl Workspace {
             return Task::ready(saved);
         }
 
+        let existing = doc.path().or(doc.recovered_from()).map(Path::to_path_buf);
         let directory = existing
             .as_ref()
             .and_then(|p| p.parent().map(|p| p.to_path_buf()))
@@ -279,15 +342,18 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Err(err) = result {
-            let answer = window.prompt(
-                PromptLevel::Critical,
-                "The document could not be saved.",
-                Some(&err.to_string()),
-                &[PromptButton::ok("OK")],
-                cx,
-            );
-            cx.spawn(async move |_, _| answer.await.ok()).detach();
+        match result {
+            Ok(()) => self.forget_snapshot(self.editor.read(cx).document().version()),
+            Err(err) => {
+                let answer = window.prompt(
+                    PromptLevel::Critical,
+                    "The document could not be saved.",
+                    Some(&err.to_string()),
+                    &[PromptButton::ok("OK")],
+                    cx,
+                );
+                cx.spawn(async move |_, _| answer.await.ok()).detach();
+            }
         }
         self.refresh(window, cx);
         cx.notify();
@@ -300,9 +366,13 @@ impl Workspace {
     /// Close the window once [`Self::confirm_close`] allows it.
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let confirm = self.confirm_close(window, cx);
-        cx.spawn_in(window, async move |_, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             if confirm.await != CloseOutcome::Cancel {
-                cx.update(|window, _| window.remove_window()).ok();
+                this.update_in(cx, |this, window, cx| {
+                    this.forget_snapshot(this.editor.read(cx).document().version());
+                    window.remove_window();
+                })
+                .ok();
             }
         })
         .detach();
@@ -657,6 +727,14 @@ fn dirs_home() -> Option<PathBuf> {
     std::env::var_os("HOME").map(PathBuf::from)
 }
 
+/// Logged once: a failing folder fails every 2 s.
+fn report_autosave_error(err: std::io::Error) {
+    static REPORTED: AtomicBool = AtomicBool::new(false);
+    if !REPORTED.swap(true, Ordering::Relaxed) {
+        log::error!("couldn't save a recovery snapshot: {err}");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
@@ -664,22 +742,45 @@ mod tests {
     use std::rc::Rc;
 
     use gpui::{EntityInputHandler, Keystroke, TestAppContext, VisualTestContext, WindowHandle};
-    use tern_core::Document;
+    use tern_core::RecoveryStore;
+    use tern_core::recovery::snapshot_texts as snapshots;
 
     use super::*;
 
     fn untitled(cx: &mut TestAppContext) -> WindowHandle<Workspace> {
-        cx.add_window(|window, cx| Workspace::new(Document::new(), window, cx))
+        cx.add_window(|window, cx| Workspace::new(Document::new(), None, window, cx))
     }
 
+    /// Types through the editor's input handler so `Changed` fires, as it does
+    /// for the keyboard.
     fn type_text(handle: WindowHandle<Workspace>, text: &str, cx: &mut TestAppContext) {
         handle
-            .update(cx, |workspace, _, cx| {
-                workspace
-                    .editor()
-                    .update(cx, |editor, _| editor.document_mut().insert(text))
+            .update(cx, |workspace, window, cx| {
+                workspace.editor().update(cx, |editor, cx| {
+                    editor.replace_text_in_range(None, text, window, cx)
+                })
             })
             .unwrap();
+    }
+
+    fn recovery_folder(test: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("tern-recovery-{test}-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        dir
+    }
+
+    fn autosaving(
+        document: Document,
+        store: &RecoveryStore,
+        cx: &mut TestAppContext,
+    ) -> WindowHandle<Workspace> {
+        let slot = store.slot();
+        cx.add_window(|window, cx| Workspace::new(document, Some(slot), window, cx))
+    }
+
+    fn advance(seconds: f64, cx: &mut TestAppContext) {
+        cx.executor()
+            .advance_clock(Duration::from_secs_f64(seconds));
     }
 
     fn edit(
@@ -753,7 +854,7 @@ mod tests {
     async fn large_document_word_count_updates_after_a_typing_pause(cx: &mut TestAppContext) {
         let document = large_document();
         let opened = markdown::stats(&document.text()).words;
-        let handle = cx.add_window(|window, cx| Workspace::new(document, window, cx));
+        let handle = cx.add_window(|window, cx| Workspace::new(document, None, window, cx));
         assert_eq!(
             shown_words(handle, cx),
             None,
@@ -781,7 +882,7 @@ mod tests {
 
     #[gpui::test]
     async fn each_edit_restarts_the_typing_pause(cx: &mut TestAppContext) {
-        let handle = cx.add_window(|window, cx| Workspace::new(large_document(), window, cx));
+        let handle = cx.add_window(|window, cx| Workspace::new(large_document(), None, window, cx));
         cx.run_until_parked();
         let opened = shown_words(handle, cx);
         edit(handle, 0..0, "one ", cx);
@@ -802,7 +903,7 @@ mod tests {
     async fn a_pause_that_ends_during_a_count_still_counts_the_latest_text(
         cx: &mut TestAppContext,
     ) {
-        let handle = cx.add_window(|window, cx| Workspace::new(large_document(), window, cx));
+        let handle = cx.add_window(|window, cx| Workspace::new(large_document(), None, window, cx));
         edit(handle, 0..0, "Three more words ", cx);
         cx.dispatcher.advance_clock_to_next_delayed();
         cx.run_until_parked();
@@ -816,7 +917,7 @@ mod tests {
     async fn an_older_count_never_replaces_a_newer_one(cx: &mut TestAppContext) {
         let document = large_document();
         let len = document.buffer().offset_to_utf16(document.buffer().len());
-        let handle = cx.add_window(|window, cx| Workspace::new(document, window, cx));
+        let handle = cx.add_window(|window, cx| Workspace::new(document, None, window, cx));
         edit(handle, 0..len, "short note", cx);
         assert_eq!(shown_words(handle, cx), Some(2));
         cx.run_until_parked();
@@ -889,7 +990,7 @@ mod tests {
         let path = dir.join("note.md");
         std::fs::write(&path, "").unwrap();
         let document = Document::open(&path).unwrap();
-        let handle = cx.add_window(|window, cx| Workspace::new(document, window, cx));
+        let handle = cx.add_window(|window, cx| Workspace::new(document, None, window, cx));
         type_text(handle, "kept", cx);
         let outcome = confirm(handle, cx);
         cx.simulate_prompt_answer("Save");
@@ -910,7 +1011,7 @@ mod tests {
         let path = dir.join("note.md");
         std::fs::write(&path, text).unwrap();
         let document = Document::open(&path).unwrap();
-        let handle = cx.add_window(|window, cx| Workspace::new(document, window, cx));
+        let handle = cx.add_window(|window, cx| Workspace::new(document, None, window, cx));
         (dir, path, handle)
     }
 
@@ -1036,6 +1137,356 @@ mod tests {
         assert!(matches!(third.await, CloseOutcome::Discard { .. }));
     }
 
+    #[gpui::test]
+    fn typing_is_snapshotted_once_the_delay_passes(cx: &mut TestAppContext) {
+        let dir = recovery_folder("ws-delay");
+        let store = RecoveryStore::new(&dir);
+        let handle = autosaving(Document::new(), &store, cx);
+        type_text(handle, "draft", cx);
+
+        advance(1.9, cx);
+        assert!(snapshots(&dir).is_empty(), "not before the delay");
+        advance(0.1, cx);
+        assert_eq!(snapshots(&dir), ["draft"]);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[gpui::test]
+    fn continuous_typing_is_still_snapshotted_within_the_delay(cx: &mut TestAppContext) {
+        let dir = recovery_folder("ws-steady");
+        let store = RecoveryStore::new(&dir);
+        let handle = autosaving(Document::new(), &store, cx);
+        for key in ["a", "b", "c", "d"] {
+            type_text(handle, key, cx);
+            advance(0.5, cx);
+        }
+        assert_eq!(snapshots(&dir), ["abcd"]);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[gpui::test]
+    async fn save_removes_the_snapshot(cx: &mut TestAppContext) {
+        let dir = recovery_folder("ws-save");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("note.md");
+        std::fs::write(&path, "").unwrap();
+        let store = RecoveryStore::new(dir.join("recovery"));
+        let handle = autosaving(Document::open(&path).unwrap(), &store, cx);
+        type_text(handle, "kept", cx);
+        advance(2., cx);
+        assert_eq!(snapshots(&dir.join("recovery")), ["kept"]);
+
+        let saved = handle
+            .update(cx, |workspace, window, cx| {
+                workspace.save_document(false, window, cx)
+            })
+            .unwrap();
+        assert!(saved.await);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "kept");
+        assert!(snapshots(&dir.join("recovery")).is_empty());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[gpui::test]
+    async fn a_failed_save_keeps_the_snapshot(cx: &mut TestAppContext) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = recovery_folder("ws-save-fails");
+        let docs = dir.join("docs");
+        std::fs::create_dir_all(&docs).unwrap();
+        let path = docs.join("note.md");
+        std::fs::write(&path, "").unwrap();
+        let recovery = dir.join("recovery");
+        let store = RecoveryStore::new(&recovery);
+        let handle = autosaving(Document::open(&path).unwrap(), &store, cx);
+        type_text(handle, "kept", cx);
+        advance(2., cx);
+        assert_eq!(snapshots(&recovery), ["kept"]);
+
+        let permissions = |mode| std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(&docs, permissions(0o555)).unwrap();
+        let saved = handle
+            .update(cx, |workspace, window, cx| {
+                workspace.save_document(false, window, cx)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        std::fs::set_permissions(&docs, permissions(0o755)).unwrap();
+        let (message, _) = cx.pending_prompt().expect("a save-failed alert");
+        assert_eq!(message, "The document could not be saved.");
+        cx.simulate_prompt_answer("OK");
+        assert!(!saved.await);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
+        assert_eq!(snapshots(&recovery), ["kept"]);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[gpui::test]
+    async fn a_cancelled_overwrite_keeps_the_snapshot_and_overwrite_removes_it(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = recovery_folder("ws-overwrite");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("note.md");
+        std::fs::write(&path, "original\n").unwrap();
+        let recovery = dir.join("recovery");
+        let store = RecoveryStore::new(&recovery);
+        let handle = autosaving(Document::open(&path).unwrap(), &store, cx);
+        type_text(handle, "mine ", cx);
+        advance(2., cx);
+        assert_eq!(snapshots(&recovery), ["mine original\n"]);
+        std::fs::write(&path, "from another app\n").unwrap();
+
+        let saved = save(handle, cx);
+        cx.simulate_prompt_answer("Cancel");
+        assert!(!saved.await);
+        assert_eq!(snapshots(&recovery), ["mine original\n"]);
+
+        let saved = save(handle, cx);
+        cx.simulate_prompt_answer("Overwrite");
+        assert!(saved.await);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "mine original\n");
+        assert!(snapshots(&recovery).is_empty());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[gpui::test]
+    async fn save_as_removes_the_snapshot(cx: &mut TestAppContext) {
+        let dir = recovery_folder("ws-save-as");
+        std::fs::create_dir_all(&dir).unwrap();
+        let recovery = dir.join("recovery");
+        let store = RecoveryStore::new(&recovery);
+        let handle = autosaving(Document::new(), &store, cx);
+        type_text(handle, "named", cx);
+        advance(2., cx);
+        assert_eq!(snapshots(&recovery), ["named"]);
+
+        let saved = handle
+            .update(cx, |workspace, window, cx| {
+                workspace.save_document(true, window, cx)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let path = dir.join("named.md");
+        cx.simulate_new_path_selection(|_| Some(path.clone()));
+        assert!(saved.await);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "named");
+        assert!(snapshots(&recovery).is_empty());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[gpui::test]
+    async fn cancelling_the_save_panel_keeps_the_snapshot(cx: &mut TestAppContext) {
+        let dir = recovery_folder("ws-panel-cancel");
+        std::fs::create_dir_all(&dir).unwrap();
+        let recovery = dir.join("recovery");
+        let store = RecoveryStore::new(&recovery);
+        let handle = autosaving(Document::new(), &store, cx);
+        type_text(handle, "named", cx);
+        advance(2., cx);
+        assert_eq!(snapshots(&recovery), ["named"]);
+
+        for save_as in [true, false] {
+            let saved = handle
+                .update(cx, |workspace, window, cx| {
+                    workspace.save_document(save_as, window, cx)
+                })
+                .unwrap();
+            cx.run_until_parked();
+            cx.simulate_new_path_selection(|_| None);
+            assert!(!saved.await, "save_as: {save_as}");
+            assert!(is_dirty(handle, cx));
+            assert_eq!(snapshots(&recovery), ["named"], "save_as: {save_as}");
+        }
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[gpui::test]
+    async fn a_failed_save_as_keeps_the_snapshot(cx: &mut TestAppContext) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = recovery_folder("ws-save-as-fails");
+        let locked = dir.join("locked");
+        std::fs::create_dir_all(&locked).unwrap();
+        let recovery = dir.join("recovery");
+        let store = RecoveryStore::new(&recovery);
+        let handle = autosaving(Document::new(), &store, cx);
+        type_text(handle, "named", cx);
+        advance(2., cx);
+        assert_eq!(snapshots(&recovery), ["named"]);
+
+        let permissions = |mode| std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(&locked, permissions(0o555)).unwrap();
+        let saved = handle
+            .update(cx, |workspace, window, cx| {
+                workspace.save_document(true, window, cx)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let path = locked.join("named.md");
+        cx.simulate_new_path_selection(|_| Some(path.clone()));
+        cx.run_until_parked();
+        std::fs::set_permissions(&locked, permissions(0o755)).unwrap();
+        let (message, _) = cx.pending_prompt().expect("a save-failed alert");
+        assert_eq!(message, "The document could not be saved.");
+        cx.simulate_prompt_answer("OK");
+        assert!(!saved.await);
+        assert!(!path.exists());
+        assert_eq!(snapshots(&recovery), ["named"]);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[gpui::test]
+    async fn a_failed_overwrite_keeps_the_snapshot(cx: &mut TestAppContext) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = recovery_folder("ws-overwrite-fails");
+        let docs = dir.join("docs");
+        std::fs::create_dir_all(&docs).unwrap();
+        let path = docs.join("note.md");
+        std::fs::write(&path, "original\n").unwrap();
+        let recovery = dir.join("recovery");
+        let store = RecoveryStore::new(&recovery);
+        let handle = autosaving(Document::open(&path).unwrap(), &store, cx);
+        type_text(handle, "mine ", cx);
+        advance(2., cx);
+        assert_eq!(snapshots(&recovery), ["mine original\n"]);
+        std::fs::write(&path, "from another app\n").unwrap();
+
+        let permissions = |mode| std::fs::Permissions::from_mode(mode);
+        let saved = save(handle, cx);
+        std::fs::set_permissions(&docs, permissions(0o555)).unwrap();
+        cx.simulate_prompt_answer("Overwrite");
+        cx.run_until_parked();
+        std::fs::set_permissions(&docs, permissions(0o755)).unwrap();
+        let (message, _) = cx.pending_prompt().expect("a save-failed alert");
+        assert_eq!(message, "The document could not be saved.");
+        cx.simulate_prompt_answer("OK");
+        assert!(!saved.await);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "from another app\n"
+        );
+        assert_eq!(snapshots(&recovery), ["mine original\n"]);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[gpui::test]
+    fn closing_then_cancelling_the_overwrite_keeps_the_window_the_file_and_the_snapshot(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = recovery_folder("ws-close-overwrite");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("note.md");
+        std::fs::write(&path, "original\n").unwrap();
+        let recovery = dir.join("recovery");
+        let store = RecoveryStore::new(&recovery);
+        let handle = autosaving(Document::open(&path).unwrap(), &store, cx);
+        type_text(handle, "mine ", cx);
+        advance(2., cx);
+        assert_eq!(snapshots(&recovery), ["mine original\n"]);
+        std::fs::write(&path, "from another app\n").unwrap();
+
+        handle
+            .update(cx, |workspace, window, cx| workspace.close(window, cx))
+            .unwrap();
+        cx.run_until_parked();
+        cx.simulate_prompt_answer("Save");
+        cx.run_until_parked();
+        let (message, _) = cx.pending_prompt().expect("asks before overwriting");
+        assert_eq!(
+            message,
+            "“note.md” has been changed by another application."
+        );
+        cx.simulate_prompt_answer("Cancel");
+        cx.run_until_parked();
+        assert_eq!(cx.windows().len(), 1, "the window stays open");
+        assert!(is_dirty(handle, cx));
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "from another app\n"
+        );
+        assert_eq!(snapshots(&recovery), ["mine original\n"]);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[gpui::test]
+    fn closing_with_dont_save_removes_the_snapshot_and_the_pending_timer_writes_nothing(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = recovery_folder("ws-dont-save");
+        let store = RecoveryStore::new(&dir);
+        let handle = autosaving(Document::new(), &store, cx);
+        type_text(handle, "draft", cx);
+        advance(2., cx);
+        assert_eq!(snapshots(&dir), ["draft"]);
+        type_text(handle, " more", cx);
+
+        handle
+            .update(cx, |workspace, window, cx| workspace.close(window, cx))
+            .unwrap();
+        cx.run_until_parked();
+        cx.simulate_prompt_answer("Don’t Save");
+        cx.run_until_parked();
+        assert!(cx.windows().is_empty(), "the window closed");
+        assert!(snapshots(&dir).is_empty());
+        advance(2., cx);
+        assert!(
+            snapshots(&dir).is_empty(),
+            "the pending timer wrote nothing"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[gpui::test]
+    fn closing_leaves_no_snapshot_even_of_edits_made_while_asking(cx: &mut TestAppContext) {
+        let dir = recovery_folder("ws-close");
+        let store = RecoveryStore::new(&dir);
+        let handle = autosaving(Document::new(), &store, cx);
+        type_text(handle, "a", cx);
+        handle
+            .update(cx, |workspace, window, cx| workspace.close(window, cx))
+            .unwrap();
+        cx.run_until_parked();
+        type_text(handle, "b", cx);
+        advance(2., cx);
+        assert_eq!(snapshots(&dir), ["ab"]);
+
+        cx.simulate_prompt_answer("Don’t Save");
+        cx.run_until_parked();
+        assert!(cx.windows().is_empty(), "the window closed");
+        assert!(snapshots(&dir).is_empty());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[gpui::test]
+    fn quit_snapshots_unsaved_text_before_the_timer_fires(cx: &mut TestAppContext) {
+        let dir = recovery_folder("ws-quit");
+        let store = RecoveryStore::new(&dir);
+        let handle = autosaving(Document::new(), &store, cx);
+        type_text(handle, "draft", cx);
+        advance(0.5, cx);
+        assert!(snapshots(&dir).is_empty());
+
+        cx.update(|cx| cx.shutdown());
+        assert_eq!(snapshots(&dir), ["draft"]);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[gpui::test]
+    fn quit_after_a_deleted_folder_writes_every_snapshot_again(cx: &mut TestAppContext) {
+        let dir = recovery_folder("ws-quit-deleted");
+        let store = RecoveryStore::new(&dir);
+        let one = autosaving(Document::new(), &store, cx);
+        let two = autosaving(Document::new(), &store, cx);
+        type_text(one, "window one", cx);
+        type_text(two, "window two", cx);
+        advance(2., cx);
+        assert_eq!(snapshots(&dir), ["window one", "window two"]);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+        cx.update(|cx| cx.shutdown());
+        assert_eq!(snapshots(&dir), ["window one", "window two"]);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
     /// A window on `text` with Tern's key bindings, driven by keystrokes.
     fn window_on(
         text: &str,
@@ -1043,8 +1494,9 @@ mod tests {
     ) -> (WindowHandle<Workspace>, VisualTestContext) {
         cx.update(crate::bind_keys);
         let text = text.to_string();
-        let handle =
-            cx.add_window(move |window, cx| Workspace::new(Document::from_text(&text), window, cx));
+        let handle = cx.add_window(move |window, cx| {
+            Workspace::new(Document::from_text(&text), None, window, cx)
+        });
         let mut cx = VisualTestContext::from_window(handle.into(), cx);
         handle
             .update(&mut cx, |workspace, window, cx| {

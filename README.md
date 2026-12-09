@@ -36,7 +36,8 @@ There's no web view or Electron.
   (⌥ word motion, ⌘ line motion, Emacs-style ⌃A/⌃E).
 - **Safe saves.** Files are written atomically. Tern asks before discarding
   unsaved changes when you close a window or quit, and before overwriting a
-  file that another app changed.
+  file that another app changed. Unsaved text is also snapshotted every couple
+  of seconds, so after a crash Tern reopens it at the next launch.
 
 ## Building
 

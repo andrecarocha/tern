@@ -2069,7 +2069,7 @@ mod tests {
     #[gpui::test]
     async fn caret_blinks_only_while_the_window_has_the_keyboard(cx: &mut TestAppContext) {
         let (workspace, cx) =
-            cx.add_window_view(|window, cx| Workspace::new(Document::new(), window, cx));
+            cx.add_window_view(|window, cx| Workspace::new(Document::new(), None, window, cx));
         let editor = workspace.read_with(cx, |workspace, _| workspace.editor().clone());
         cx.update(|window, cx| {
             window.activate_window();
@@ -2115,7 +2115,7 @@ mod tests {
     #[gpui::test]
     async fn caret_does_not_blink_over_a_selection(cx: &mut TestAppContext) {
         let (workspace, cx) =
-            cx.add_window_view(|window, cx| Workspace::new(Document::new(), window, cx));
+            cx.add_window_view(|window, cx| Workspace::new(Document::new(), None, window, cx));
         let editor = workspace.read_with(cx, |workspace, _| workspace.editor().clone());
         cx.update(|window, cx| {
             window.activate_window();
@@ -2143,7 +2143,7 @@ mod tests {
     #[gpui::test]
     async fn caret_stops_blinking_when_the_editor_loses_focus(cx: &mut TestAppContext) {
         let (workspace, cx) =
-            cx.add_window_view(|window, cx| Workspace::new(Document::new(), window, cx));
+            cx.add_window_view(|window, cx| Workspace::new(Document::new(), None, window, cx));
         let editor = workspace.read_with(cx, |workspace, _| workspace.editor().clone());
         cx.update(|window, cx| {
             window.activate_window();
@@ -2168,8 +2168,9 @@ mod tests {
     fn key_window_on(text: &str, cx: &mut TestAppContext) -> (Entity<Editor>, VisualTestContext) {
         cx.update(crate::bind_keys);
         let text = text.to_string();
-        let handle =
-            cx.add_window(move |window, cx| Workspace::new(Document::from_text(&text), window, cx));
+        let handle = cx.add_window(move |window, cx| {
+            Workspace::new(Document::from_text(&text), None, window, cx)
+        });
         let mut cx = VisualTestContext::from_window(handle.into(), cx);
         let editor = handle
             .update(&mut cx, |workspace, window, cx| {

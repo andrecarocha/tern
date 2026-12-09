@@ -9,7 +9,7 @@ use std::io::{self, Write as _};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::Buffer;
 use crate::history::{Edit, EditKind, History};
@@ -46,7 +46,7 @@ impl Selection {
 /// The file as this document last read or wrote it. A different stamp at
 /// save time means another app wrote the file in between.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct DiskStamp {
+pub(crate) struct DiskStamp {
     len: u64,
     modified: Option<SystemTime>,
     #[cfg(unix)]
@@ -69,8 +69,46 @@ impl DiskStamp {
         }
     }
 
-    fn read(path: &Path) -> io::Result<Self> {
+    pub(crate) fn read(path: &Path) -> io::Result<Self> {
         fs::metadata(path).map(|meta| Self::of(&meta))
+    }
+
+    /// Whether `now` is still the file this stamp describes after Tern
+    /// restarted, perhaps with the machine. The device number is left out
+    /// because it can change when volumes mount in another order.
+    pub(crate) fn unchanged_since_restart(&self, now: &Self) -> bool {
+        Self {
+            #[cfg(unix)]
+            dev: now.dev,
+            ..*self
+        } == *now
+    }
+
+    /// "<mtime_ns>:<len>:<dev>:<ino>", or `None` when the modification time
+    /// can't be stored exactly.
+    pub(crate) fn encode(&self) -> Option<String> {
+        let modified = self.modified?.duration_since(UNIX_EPOCH).ok()?.as_nanos();
+        #[cfg(unix)]
+        return Some(format!("{modified}:{}:{}:{}", self.len, self.dev, self.ino));
+        #[cfg(not(unix))]
+        Some(format!("{modified}:{}", self.len))
+    }
+
+    pub(crate) fn decode(field: &str) -> Option<Self> {
+        let mut parts = field.split(':');
+        let modified: u128 = parts.next()?.parse().ok()?;
+        let secs = u64::try_from(modified / 1_000_000_000).ok()?;
+        let modified =
+            UNIX_EPOCH.checked_add(Duration::new(secs, (modified % 1_000_000_000) as u32))?;
+        let stamp = Self {
+            len: parts.next()?.parse().ok()?,
+            modified: Some(modified),
+            #[cfg(unix)]
+            dev: parts.next()?.parse().ok()?,
+            #[cfg(unix)]
+            ino: parts.next()?.parse().ok()?,
+        };
+        parts.next().is_none().then_some(stamp)
     }
 }
 
@@ -93,6 +131,10 @@ pub struct Document {
     selection: Selection,
     history: History,
     path: Option<PathBuf>,
+    /// For a document recovered as an unbound "(recovered)" copy, for any
+    /// `CopyReason`: the file it came from. It names the window and seeds
+    /// Save As; ⌘S never writes it.
+    recovered_from: Option<PathBuf>,
     disk: Option<DiskStamp>,
     /// Incremented on every content change; lets views cache derived data.
     version: u64,
@@ -122,6 +164,25 @@ impl Document {
             disk,
             ..Self::from_text(&text)
         })
+    }
+
+    /// Unsaved text found in a recovery snapshot, bound to `path` (or an
+    /// unbound copy of `recovered_from`) but not read from it: dirty until
+    /// saved, and the file is untouched until then. `disk` is the base a save
+    /// checks the file against, as if this document had opened it.
+    pub(crate) fn recovered(
+        path: Option<PathBuf>,
+        recovered_from: Option<PathBuf>,
+        disk: Option<DiskStamp>,
+        text: &str,
+    ) -> Self {
+        Self {
+            path,
+            recovered_from,
+            disk,
+            version: 1,
+            ..Self::from_text(text)
+        }
     }
 
     /// Write the document to its path without changing which file that path
@@ -165,6 +226,7 @@ impl Document {
         };
         write_unchecked(&path, &self.buffer, existing, &mut self.disk)?;
         self.path = Some(path);
+        self.recovered_from = None;
         self.saved_version = self.version;
         Ok(())
     }
@@ -187,6 +249,15 @@ impl Document {
         self.path.as_deref()
     }
 
+    /// The file as this document last read or wrote it.
+    pub(crate) fn disk(&self) -> Option<DiskStamp> {
+        self.disk
+    }
+
+    pub fn recovered_from(&self) -> Option<&Path> {
+        self.recovered_from.as_deref()
+    }
+
     pub fn version(&self) -> u64 {
         self.version
     }
@@ -196,11 +267,13 @@ impl Document {
     }
 
     pub fn title(&self) -> String {
-        self.path
-            .as_ref()
-            .and_then(|p| p.file_name())
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "Untitled".into())
+        let name = |path: &Path| path.file_name().map(|n| n.to_string_lossy().into_owned());
+        match (self.path(), self.recovered_from()) {
+            (Some(path), _) => name(path),
+            (None, Some(from)) => name(from).map(|name| format!("{name} (recovered)")),
+            (None, None) => None,
+        }
+        .unwrap_or_else(|| "Untitled".into())
     }
 
     /// (line, column) of the cursor, both 0-based; column counts chars.
@@ -1665,11 +1738,13 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     fn chmod(args: &[&str], path: &Path) {
-        let status = std::process::Command::new("/bin/chmod")
-            .args(args)
-            .arg(path)
-            .status()
-            .unwrap();
+        let status = crate::spawning(|| {
+            std::process::Command::new("/bin/chmod")
+                .args(args)
+                .arg(path)
+                .status()
+        })
+        .unwrap();
         assert!(status.success(), "chmod {args:?} failed");
     }
 
@@ -2128,11 +2203,13 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     fn acl_listing(path: &Path) -> String {
-        let listing = std::process::Command::new("/bin/ls")
-            .arg("-le")
-            .arg(path)
-            .output()
-            .unwrap();
+        let listing = crate::spawning(|| {
+            std::process::Command::new("/bin/ls")
+                .arg("-le")
+                .arg(path)
+                .output()
+        })
+        .unwrap();
         String::from_utf8_lossy(&listing.stdout).into_owned()
     }
 
@@ -2474,11 +2551,13 @@ mod tests {
     /// Runs hdiutil with its output captured, so it stays out of the test output.
     #[cfg(target_os = "macos")]
     fn hdiutil(args: &[&str], paths: &[&Path]) -> Result<(), String> {
-        let output = std::process::Command::new("/usr/bin/hdiutil")
-            .args(args)
-            .args(paths)
-            .output()
-            .map_err(|err| format!("hdiutil {args:?}: {err}"))?;
+        let output = crate::spawning(|| {
+            std::process::Command::new("/usr/bin/hdiutil")
+                .args(args)
+                .args(paths)
+                .output()
+        })
+        .map_err(|err| format!("hdiutil {args:?}: {err}"))?;
         if output.status.success() {
             return Ok(());
         }
