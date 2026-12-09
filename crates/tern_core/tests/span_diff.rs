@@ -34,7 +34,7 @@
 use std::ops::Range;
 
 use pulldown_cmark::{CodeBlockKind, Event, LinkType, Parser, Tag};
-use tern_core::markdown::{OutlineItem, Style, analyze, front_matter, stats};
+use tern_core::markdown::{Entity, OutlineItem, Style, analyze, front_matter, stats};
 
 #[allow(dead_code)]
 #[path = "head/markdown.rs"]
@@ -448,6 +448,28 @@ fn assert_front_matter_then_body_alone(text: &str, front: Range<usize>) {
         })
         .collect();
     assert_eq!(structure.headings, headings, "{text:?}");
+    let shift_range = |r: &Range<usize>| r.start + body..r.end + body;
+    let tables: Vec<_> = alone
+        .tables
+        .into_iter()
+        .map(|mut table| {
+            table.range = shift_range(&table.range);
+            for cell in table.head.iter_mut().chain(table.rows.iter_mut().flatten()) {
+                cell.range = shift_range(&cell.range);
+            }
+            table
+        })
+        .collect();
+    assert_eq!(structure.tables, tables, "{text:?}");
+    let entities: Vec<_> = alone
+        .entities
+        .into_iter()
+        .map(|entity| Entity {
+            range: shift_range(&entity.range),
+            ..entity
+        })
+        .collect();
+    assert_eq!(structure.entities, entities, "{text:?}");
 }
 
 #[test]
