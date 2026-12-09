@@ -37,7 +37,7 @@ shasum $RUN/doc.md             # unchanged
 
 Return dismisses the alert without typing into the editor. The restored windows sit on top of each other, so capture the one behind with `screencapture -x -o -l <window id from winid>`. ⌘W on the Untitled window, then `$D click 550 437` (Don't Save on a 1100×780 window), removes its snapshot. ⌘S in the file-backed window writes the edit (`$D text`) and empties the folder (`$D snapshots`). For ⌘Q, Don't Save quits and leaves the folder empty.
 
-For the AppKit quit, type, then send `terminate` to your own PID only, within 2 s so the timer can't be what wrote the snapshot:
+For the AppKit quit (Dock Quit, logout), type, then send `terminate` to your own PID only. Tern shows the same unsaved-changes sheet as ⌘Q. Don't Save or Save quits and leaves the folder empty. Cancel keeps the snapshot and Tern keeps running:
 
 ```sh
 osascript -l JavaScript -e "ObjC.import('AppKit'); \$.NSRunningApplication.runningApplicationWithProcessIdentifier($(cat $RUN/tern.pid)).terminate"

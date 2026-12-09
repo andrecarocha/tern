@@ -1173,6 +1173,86 @@ mod tests {
     }
 
     #[gpui::test]
+    fn an_appkit_quit_during_a_cmd_q_prompt_waits_for_dont_save(cx: &mut TestAppContext) {
+        let (dir, _, recovery, replies) = quit_scene("integ-cmdq-appkit-ds", &["a.md"], cx);
+        let a = cx.update(|cx| workspaces(cx).next().unwrap());
+        cx.simulate_keystrokes(a.into(), "cmd-q");
+        cx.run_until_parked();
+        assert!(cx.has_pending_prompt());
+        appkit_quit(cx);
+        answer("a.md", "Don’t Save", cx);
+        assert!(!cx.has_pending_prompt(), "second prompt");
+        assert_eq!(*replies.borrow(), [(true, vec![])]);
+        cx.update(|cx| cx.shutdown());
+        assert!(snapshots(&recovery).is_empty());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[gpui::test]
+    fn an_appkit_quit_during_a_cmd_q_prompt_is_cancelled_with_it(cx: &mut TestAppContext) {
+        let (dir, _, recovery, replies) = quit_scene("integ-cmdq-appkit-c", &["a.md"], cx);
+        let a = cx.update(|cx| workspaces(cx).next().unwrap());
+        cx.simulate_keystrokes(a.into(), "cmd-q");
+        cx.run_until_parked();
+        appkit_quit(cx);
+        answer("a.md", "Cancel", cx);
+        assert!(!cx.has_pending_prompt());
+        assert_eq!(*replies.borrow(), [(false, vec!["a".to_string()])]);
+        cx.simulate_keystrokes(a.into(), "cmd-q");
+        cx.run_until_parked();
+        answer("a.md", "Don’t Save", cx);
+        assert_eq!(replies.borrow().len(), 1, "a reply nobody waited for");
+        assert_eq!(
+            mac_quit::appkit_asks_to_terminate(),
+            mac_quit::TERMINATE_NOW
+        );
+        assert!(snapshots(&recovery).is_empty());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[gpui::test]
+    fn a_repeated_appkit_quit_asks_once_and_replies_once(cx: &mut TestAppContext) {
+        let (dir, _, recovery, replies) = quit_scene("integ-double-appkit", &["a.md", "b.md"], cx);
+        appkit_quit(cx);
+        appkit_quit(cx);
+        answer("a.md", "Don’t Save", cx);
+        appkit_quit(cx);
+        answer("b.md", "Don’t Save", cx);
+        assert!(!cx.has_pending_prompt());
+        assert_eq!(*replies.borrow(), [(true, vec![])]);
+        cx.update(|cx| cx.shutdown());
+        assert!(snapshots(&recovery).is_empty());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[gpui::test]
+    fn an_appkit_quit_while_a_close_sheet_is_up_is_refused(cx: &mut TestAppContext) {
+        let (dir, _, recovery, replies) = quit_scene("integ-close-sheet", &["a.md"], cx);
+        let a = cx.update(|cx| workspaces(cx).next().unwrap());
+        cx.dispatch_action(a.into(), CloseWindow);
+        cx.run_until_parked();
+        assert!(cx.has_pending_prompt());
+        appkit_quit(cx);
+        assert_eq!(*replies.borrow(), [(false, vec!["a".to_string()])]);
+        answer("a.md", "Cancel", cx);
+        assert_eq!(replies.borrow().len(), 1);
+        appkit_quit(cx);
+        answer("a.md", "Don’t Save", cx);
+        assert_eq!(replies.borrow()[1], (true, vec![]));
+        assert!(snapshots(&recovery).is_empty());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[gpui::test]
+    fn an_appkit_quit_with_no_windows_replies_yes(cx: &mut TestAppContext) {
+        let (dir, _, _, replies) = quit_scene("integ-no-windows", &[], cx);
+        appkit_quit(cx);
+        assert!(!cx.has_pending_prompt());
+        assert_eq!(*replies.borrow(), [(true, vec![])]);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[gpui::test]
     fn quit_tern_during_an_appkit_quit_adds_no_second_prompt(cx: &mut TestAppContext) {
         let (dir, _, _, replies) = quit_scene("appkit-then-menu", &["a.md"], cx);
         let a = cx.update(|cx| workspaces(cx).next().unwrap());
