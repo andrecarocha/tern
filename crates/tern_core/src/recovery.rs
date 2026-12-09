@@ -24,7 +24,7 @@ use ropey::Rope;
 use crate::Document;
 use crate::document::DiskStamp;
 
-const MAGIC: &[u8] = b"tern-recovery 1\n";
+const MAGIC: &[u8] = b"tern-recovery 2\n";
 const SUFFIX: &str = ".tern-recovery";
 const TEMP_SUFFIX: &str = ".tern-recovery.tmp";
 const LOCK_SUFFIX: &str = ".lock";
@@ -76,8 +76,8 @@ impl RecoveryStore {
     /// Every valid snapshot left by a Tern that is no longer running, as a
     /// dirty document, oldest first. Each is moved into this session and keeps
     /// its file through `slot`, so a second crash before the next edit still
-    /// has it. A document is bound to its file only if the file looks as it
-    /// did when the snapshot was taken and no newer snapshot binds to it,
+    /// has it. A document is bound to its file only if the file is still as
+    /// the document last opened or saved it and no newer snapshot binds to it,
     /// whether taken here or by a Tern launching at the same moment;
     /// otherwise it comes back as an unbound copy, so ⌘S asks for a path
     /// instead of writing the file. Invalid files are left on disk, since a
@@ -363,6 +363,19 @@ impl Session {
         }
         fs::rename(&staged, lock_file(&self.dir, &self.id))?;
         Ok(file)
+    }
+}
+
+#[cfg(test)]
+impl Drop for Session {
+    fn drop(&mut self) {
+        let _closing = crate::SPAWNING
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.lock
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
     }
 }
 
@@ -983,7 +996,8 @@ pub struct Recovered {
 /// Why a recovered document came back as an unbound "(recovered)" copy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CopyReason {
-    /// The file changed or went missing after the snapshot was taken.
+    /// The file changed or went missing since the document last opened or
+    /// saved it.
     FileChanged,
     /// A newer recovered snapshot whose file is unchanged is bound to it.
     NewerSnapshot,
@@ -1384,17 +1398,30 @@ mod tests {
         let mut padded = valid.clone();
         padded.push(b'x');
         let mut bad_magic = valid.clone();
-        bad_magic[14] = b'2';
-        let bad: [(&str, Vec<u8>); 6] = [
+        bad_magic[14] = b'3';
+        let bad: [(&str, Vec<u8>); 8] = [
             ("truncated", valid[..valid.len() - 1].to_vec()),
             ("padded", padded),
             ("bad-magic", bad_magic),
-            ("bad-counts", b"tern-recovery 1\n0 x\nabc".to_vec()),
-            ("not-utf8", b"tern-recovery 1\n0 3\nca\xe9".to_vec()),
-            ("relative", b"tern-recovery 1\n8 4\nnotes.mdtext".to_vec()),
+            ("bad-counts", [MAGIC, b"0 x\nabc"].concat()),
+            ("not-utf8", [MAGIC, b"0 3\nca\xe9"].concat()),
+            ("relative", [MAGIC, b"8 4\nnotes.mdtext"].concat()),
+            // Version 1 bound a snapshot to the file as it was at snapshot time.
+            ("version-1", b"tern-recovery 1\n0 2 -\nv1".to_vec()),
+            (
+                "version-1-missing",
+                b"tern-recovery 1\n12 2 missing\n/tmp/gone.mdv1".to_vec(),
+            ),
         ];
         for (name, bytes) in &bad {
             fs::write(dir.join(format!("{name}{SUFFIX}")), bytes).unwrap();
+        }
+        for (name, bytes) in &bad[6..] {
+            let current = [MAGIC, &bytes[MAGIC.len()..]].concat();
+            assert!(
+                decode(&current).is_some(),
+                "{name} is valid but for its version"
+            );
         }
         let temp = format!(".old.1-2{TEMP_SUFFIX}");
         fs::write(dir.join(&temp), &valid).unwrap();
@@ -1735,6 +1762,106 @@ mod tests {
             fs::read_to_string(&reappears).unwrap(),
             "made by another app after launch"
         );
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn an_outside_change_that_keeps_the_modification_time_opens_a_recovered_copy() {
+        let dir = folder("same-mtime");
+        let docs = dir.join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        let files = ["recreated.md", "replaced.md", "resized.md"].map(|n| docs.join(n));
+        let [recreated, replaced, resized] = &files;
+        for file in &files {
+            fs::write(file, "on disk").unwrap();
+        }
+        let documents = files.each_ref().map(|file| open_edited(file));
+        let modified = |file: &Path| fs::metadata(file).unwrap().modified().unwrap();
+        let set_modified = |file: &Path, time| {
+            File::options()
+                .write(true)
+                .open(file)
+                .unwrap()
+                .set_modified(time)
+                .unwrap();
+        };
+        let (replaced_at, resized_at) = (modified(replaced), modified(resized));
+        fs::remove_file(recreated).unwrap();
+        let store = RecoveryStore::new(dir.join("recovery"));
+        for document in &documents {
+            assert!(store.slot().capture(document).unwrap().write().unwrap());
+        }
+        drop(store);
+
+        fs::write(recreated, "made again before launch").unwrap();
+        let temp = docs.join("replacement.tmp");
+        fs::write(&temp, "ON DISK").unwrap();
+        set_modified(&temp, replaced_at);
+        fs::rename(&temp, replaced).unwrap();
+        fs::write(resized, "on disk, longer").unwrap();
+        set_modified(resized, resized_at);
+        assert_eq!(modified(replaced), replaced_at);
+        assert_eq!(modified(resized), resized_at);
+
+        let mut found: Vec<_> = RecoveryStore::new(dir.join("recovery"))
+            .recover()
+            .unwrap()
+            .recovered
+            .into_iter()
+            .map(|Recovered { document, copy, .. }| {
+                (document.title(), document.path().is_none(), copy)
+            })
+            .collect();
+        found.sort_by(|a, b| a.0.cmp(&b.0));
+        let copy = |name: &str| {
+            (
+                format!("{name} (recovered)"),
+                true,
+                Some(CopyReason::FileChanged),
+            )
+        };
+        assert_eq!(
+            found,
+            [
+                copy("recreated.md"),
+                copy("replaced.md"),
+                copy("resized.md")
+            ]
+        );
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_could_not_be_checked_at_the_snapshot_never_binds() {
+        let dir = folder("unchecked");
+        let parent = dir.join("docs");
+        fs::create_dir_all(&parent).unwrap();
+        let file = parent.join("note.md");
+        fs::write(&file, "on disk").unwrap();
+        let document = open_edited(&file);
+        fs::remove_dir_all(&parent).unwrap();
+        fs::write(&parent, "a file where the folder was").unwrap();
+        assert_eq!(
+            fs::metadata(&file).unwrap_err().kind(),
+            io::ErrorKind::NotADirectory
+        );
+        let store = RecoveryStore::new(dir.join("recovery"));
+        assert!(store.slot().capture(&document).unwrap().write().unwrap());
+        drop(store);
+
+        fs::remove_file(&parent).unwrap();
+        let [found] = <[Recovered; 1]>::try_from(
+            RecoveryStore::new(dir.join("recovery"))
+                .recover()
+                .unwrap()
+                .recovered,
+        )
+        .ok()
+        .unwrap();
+        assert_eq!(found.document.title(), "note.md (recovered)");
+        assert_eq!(found.document.path(), None);
+        assert_eq!(found.copy, Some(CopyReason::WasCopy));
         fs::remove_dir_all(dir).ok();
     }
 
@@ -2284,10 +2411,9 @@ mod tests {
             let image = dir.join("volume.dmg");
             let mount = dir.join("mount");
             let hdiutil = |args: &[&std::ffi::OsStr]| {
-                let status = std::process::Command::new("hdiutil")
-                    .args(args)
-                    .status()
-                    .unwrap();
+                let status =
+                    crate::spawning(|| std::process::Command::new("hdiutil").args(args).status())
+                        .unwrap();
                 assert!(status.success(), "hdiutil {args:?}");
             };
             hdiutil(&[
@@ -2318,10 +2444,12 @@ mod tests {
     impl Drop for Volume {
         fn drop(&mut self) {
             if self.mount.exists() {
-                std::process::Command::new("hdiutil")
-                    .args(["detach".as_ref(), "-quiet".as_ref(), self.mount.as_os_str()])
-                    .status()
-                    .ok();
+                crate::spawning(|| {
+                    std::process::Command::new("hdiutil")
+                        .args(["detach".as_ref(), "-quiet".as_ref(), self.mount.as_os_str()])
+                        .status()
+                })
+                .ok();
             }
             fs::remove_dir_all(&self.dir).ok();
         }

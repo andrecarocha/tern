@@ -239,13 +239,13 @@ fn announce_recovered(reopened: &[Reopened], skipped: usize, incomplete: bool, c
         [] => {}
         [name] => {
             detail += &format!(
-                " “{name}” changed or is missing on disk since these changes were made, so \
-                 they open as “{name} (recovered)”."
+                " “{name}” changed or is missing on disk since Tern last opened or saved \
+                 it, so these changes open as “{name} (recovered)”."
             )
         }
         _ => {
-            detail += " Files that changed or are missing on disk since the changes were made \
-                       open as “(recovered)” copies."
+            detail += " Changes to files that changed or are missing on disk since Tern last \
+                       opened or saved them open as “(recovered)” copies."
         }
     }
     match copies(CopyReason::NewerSnapshot).as_slice() {
@@ -1049,7 +1049,9 @@ mod tests {
         let (message, detail) = cx.pending_prompt().expect("a recovery alert");
         assert_eq!(message, "Tern recovered unsaved changes to “a.md”.");
         assert!(
-            detail.contains("“a.md” changed or is missing on disk since these changes were made"),
+            detail.contains(
+                "“a.md” changed or is missing on disk since Tern last opened or saved it"
+            ),
             "names the changed file: {detail}"
         );
         cx.simulate_prompt_answer("OK");

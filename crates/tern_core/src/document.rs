@@ -1738,11 +1738,13 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     fn chmod(args: &[&str], path: &Path) {
-        let status = std::process::Command::new("/bin/chmod")
-            .args(args)
-            .arg(path)
-            .status()
-            .unwrap();
+        let status = crate::spawning(|| {
+            std::process::Command::new("/bin/chmod")
+                .args(args)
+                .arg(path)
+                .status()
+        })
+        .unwrap();
         assert!(status.success(), "chmod {args:?} failed");
     }
 
@@ -2201,11 +2203,13 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     fn acl_listing(path: &Path) -> String {
-        let listing = std::process::Command::new("/bin/ls")
-            .arg("-le")
-            .arg(path)
-            .output()
-            .unwrap();
+        let listing = crate::spawning(|| {
+            std::process::Command::new("/bin/ls")
+                .arg("-le")
+                .arg(path)
+                .output()
+        })
+        .unwrap();
         String::from_utf8_lossy(&listing.stdout).into_owned()
     }
 
@@ -2547,11 +2551,13 @@ mod tests {
     /// Runs hdiutil with its output captured, so it stays out of the test output.
     #[cfg(target_os = "macos")]
     fn hdiutil(args: &[&str], paths: &[&Path]) -> Result<(), String> {
-        let output = std::process::Command::new("/usr/bin/hdiutil")
-            .args(args)
-            .args(paths)
-            .output()
-            .map_err(|err| format!("hdiutil {args:?}: {err}"))?;
+        let output = crate::spawning(|| {
+            std::process::Command::new("/usr/bin/hdiutil")
+                .args(args)
+                .args(paths)
+                .output()
+        })
+        .map_err(|err| format!("hdiutil {args:?}: {err}"))?;
         if output.status.success() {
             return Ok(());
         }
