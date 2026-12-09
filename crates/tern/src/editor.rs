@@ -2163,6 +2163,130 @@ mod tests {
         );
     }
 
+    /// A key window on `text` with the editor focused and the app's key
+    /// bindings, so keystrokes reach the find bar as they do in the app.
+    fn key_window_on(text: &str, cx: &mut TestAppContext) -> (Entity<Editor>, VisualTestContext) {
+        cx.update(crate::bind_keys);
+        let text = text.to_string();
+        let handle =
+            cx.add_window(move |window, cx| Workspace::new(Document::from_text(&text), window, cx));
+        let mut cx = VisualTestContext::from_window(handle.into(), cx);
+        let editor = handle
+            .update(&mut cx, |workspace, window, cx| {
+                window.activate_window();
+                window.focus(&workspace.editor().focus_handle(cx));
+                workspace.editor().clone()
+            })
+            .unwrap();
+        cx.run_until_parked();
+        (editor, cx)
+    }
+
+    /// The colors the editor paints behind the text, by theme name: the
+    /// selection first, then the find highlights.
+    fn painted_highlights(
+        editor: &Entity<Editor>,
+        cx: &mut VisualTestContext,
+    ) -> Vec<&'static str> {
+        cx.update(|window, cx| {
+            let editor = editor.read(cx);
+            let layout = editor.layout.as_ref().unwrap();
+            let theme = &editor.theme;
+            let names = [
+                (theme.selection, "selection"),
+                (theme.selection_inactive, "selection_inactive"),
+                (theme.find_match, "find_match"),
+                (theme.find_current, "find_current"),
+            ];
+            editor
+                .selection_quads(layout, editor.selection_look(window).color)
+                .into_iter()
+                .chain(editor.match_quads(layout))
+                .map(|quad| {
+                    names
+                        .iter()
+                        .find(|(color, _)| quad.background == (*color).into())
+                        .map_or("other", |(_, name)| *name)
+                })
+                .collect()
+        })
+    }
+
+    #[gpui::test]
+    async fn find_field_takes_the_caret_and_done_gives_it_back(cx: &mut TestAppContext) {
+        let (editor, mut cx) = key_window_on("Some text.", cx);
+        let cx = &mut cx;
+        assert!(look(&editor, cx).caret);
+        assert!(redraws_over_blinks(&editor, 4, cx) >= 4, "editor blinks");
+
+        cx.simulate_keystrokes("cmd-f");
+        cx.run_until_parked();
+        assert_eq!(
+            redraws_over_blinks(&editor, 4, cx),
+            0,
+            "no blinking while the find field has the keyboard"
+        );
+        assert!(
+            !look(&editor, cx).caret,
+            "the field's caret is the only one"
+        );
+
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(look(&editor, cx).caret, "caret back in the text");
+        assert!(
+            redraws_over_blinks(&editor, 4, cx) >= 4,
+            "blinks again after Done"
+        );
+    }
+
+    #[gpui::test]
+    async fn find_highlights_keep_their_colors_while_the_field_has_the_keyboard(
+        cx: &mut TestAppContext,
+    ) {
+        let (editor, mut cx) = key_window_on("tern and tern", cx);
+        let cx = &mut cx;
+        cx.simulate_keystrokes("cmd-f");
+        cx.simulate_input("tern");
+        cx.run_until_parked();
+        assert_eq!(
+            editor.read_with(cx, |editor, _| editor.document.selection().range()),
+            0..4
+        );
+        assert_eq!(
+            painted_highlights(&editor, cx),
+            ["find_current", "find_match"],
+            "the selected match shows as the current match, not a gray selection"
+        );
+
+        cx.deactivate_window();
+        assert_eq!(
+            painted_highlights(&editor, cx),
+            ["find_current", "find_match"],
+            "an inactive window keeps the find colors"
+        );
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+
+        cx.simulate_keystrokes("cmd-a");
+        cx.simulate_input("zzz");
+        cx.run_until_parked();
+        assert_eq!(
+            painted_highlights(&editor, cx),
+            ["selection_inactive"],
+            "with no match, the editor's selection grays while the field has the keyboard"
+        );
+
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert_eq!(
+            painted_highlights(&editor, cx),
+            ["selection"],
+            "Done returns the keyboard and the selection's color"
+        );
+        assert!(!look(&editor, cx).caret, "no caret over a selection");
+    }
+
     fn editor_on(text: &str, cx: &mut TestAppContext) -> WindowHandle<Editor> {
         let document = Document::from_text(text);
         let handle = cx.add_window(|window, cx| Editor::new(document, Theme::light(), window, cx));
