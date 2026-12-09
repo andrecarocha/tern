@@ -17,10 +17,11 @@ use std::time::Duration;
 use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, Element, ElementId, ElementInputHandler,
     Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable, FontStyle, FontWeight,
-    GlobalElementId, InspectorElementId, IntoElement, LayoutId, MouseButton, MouseDownEvent,
+    GlobalElementId, Hsla, InspectorElementId, IntoElement, LayoutId, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, Render, ScrollWheelEvent, SharedString,
-    StrikethroughStyle, Style, Task, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window,
-    WrappedLine, actions, div, fill, font, point, prelude::*, px, relative, size,
+    StrikethroughStyle, Style, Subscription, Task, TextAlign, TextRun, UTF16Selection,
+    UnderlineStyle, Window, WrappedLine, actions, div, fill, font, point, prelude::*, px, relative,
+    size,
 };
 use tern_core::live::{DisplayLine, LineKind, LinePlan, Live, TableRow, TaskBox};
 use tern_core::markdown::{self, OutlineItem, Span, Structure};
@@ -188,6 +189,10 @@ pub struct Editor {
     cursor_visible: bool,
     blink_epoch: usize,
     _blink_task: Option<Task<()>>,
+    /// The editor has focus in the key window. Blinking only runs then, so
+    /// background windows don't redraw.
+    has_keyboard: bool,
+    _keyboard_subscriptions: [Subscription; 3],
 }
 
 #[derive(Clone)]
@@ -410,13 +415,38 @@ struct EditorLayout {
     first_line_ix: usize,
 }
 
+#[derive(Debug, PartialEq)]
+struct SelectionLook {
+    caret: bool,
+    color: Hsla,
+}
+
 impl EventEmitter<EditorEvent> for Editor {}
 
 impl Editor {
-    pub fn new(document: Document, theme: Theme, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        document: Document,
+        theme: Theme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let focus_handle = cx.focus_handle();
+        // A window that is key when it opens sends its first focus-in before
+        // these focus listeners are active, so activation re-reads the state too.
+        let keyboard_subscriptions = [
+            cx.on_focus_in(&focus_handle, window, |editor, window, cx| {
+                editor.sync_keyboard(window, cx)
+            }),
+            cx.on_focus_out(&focus_handle, window, |editor, _, window, cx| {
+                editor.sync_keyboard(window, cx)
+            }),
+            cx.observe_window_activation(window, |editor, window, cx| {
+                editor.sync_keyboard(window, cx)
+            }),
+        ];
         let mut editor = Self {
             document,
-            focus_handle: cx.focus_handle(),
+            focus_handle,
             theme,
             highlights: Vec::new(),
             structure: Structure::default(),
@@ -440,9 +470,10 @@ impl Editor {
             cursor_visible: true,
             blink_epoch: 0,
             _blink_task: None,
+            has_keyboard: false,
+            _keyboard_subscriptions: keyboard_subscriptions,
         };
         editor.refresh_highlights();
-        editor.pause_blink(cx);
         editor
     }
 
@@ -670,9 +701,26 @@ impl Editor {
         cx.notify();
     }
 
+    fn sync_keyboard(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let has_keyboard = self.has_keyboard_in(window);
+        if has_keyboard != self.has_keyboard {
+            self.has_keyboard = has_keyboard;
+            self.pause_blink(cx);
+            cx.notify();
+        }
+    }
+
+    fn has_keyboard_in(&self, window: &Window) -> bool {
+        window.is_window_active() && self.focus_handle.is_focused(window)
+    }
+
     fn pause_blink(&mut self, cx: &mut Context<Self>) {
         self.cursor_visible = true;
         self.blink_epoch += 1;
+        if !self.has_keyboard || !self.document.selection().range().is_empty() {
+            self._blink_task = None;
+            return;
+        }
         let epoch = self.blink_epoch;
         self._blink_task = Some(cx.spawn(async move |this, cx| {
             loop {
@@ -1473,9 +1521,26 @@ impl Editor {
         }
     }
 
+    /// The caret shows only with the keyboard and no selection. The selection
+    /// grays out without the keyboard, like other macOS text views. Find
+    /// highlights keep their colors either way.
+    fn selection_look(&self, window: &Window) -> SelectionLook {
+        let has_keyboard = self.has_keyboard_in(window);
+        SelectionLook {
+            caret: has_keyboard
+                && self.cursor_visible
+                && self.document.selection().range().is_empty(),
+            color: if has_keyboard {
+                self.theme.selection
+            } else {
+                self.theme.selection_inactive
+            },
+        }
+    }
+
     /// Quads for the selection highlight, one per visual row. A selected
     /// find match is drawn by `match_quads` instead.
-    fn selection_quads(&self, layout: &EditorLayout) -> Vec<PaintQuad> {
+    fn selection_quads(&self, layout: &EditorLayout, color: Hsla) -> Vec<PaintQuad> {
         let sel = self.document.selection().range();
         let mut quads = Vec::new();
         if sel.is_empty() || self.current_match().is_some() {
@@ -1496,7 +1561,7 @@ impl Editor {
             };
             let past_end = sel.end > line_end;
             for bounds in line.row_bounds(p0, p1, layout.wrap_width, past_end) {
-                quads.push(fill(bounds, self.theme.selection));
+                quads.push(fill(bounds, color));
             }
         }
         quads
@@ -1828,9 +1893,11 @@ impl Element for EditorElement {
         let editor = self.editor.read(cx);
         let focus_handle = editor.focus_handle.clone();
         let theme = editor.theme.clone();
-        let selection_quads = editor.selection_quads(layout);
+        let look = editor.selection_look(window);
+        let selection_quads = editor.selection_quads(layout, look.color);
         let match_quads = editor.match_quads(layout);
-        let caret = (focus_handle.is_focused(window) && editor.cursor_visible)
+        let caret = look
+            .caret
             .then(|| editor.caret_position(editor.document.selection().head))
             .flatten();
 
@@ -1972,16 +2039,257 @@ fn fit_columns(natural: &[Pixels], wrap_width: Pixels) -> Rc<TableColumns> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::hint::black_box;
     use std::time::Duration;
 
-    use gpui::{TestAppContext, WindowHandle};
+    use gpui::{TestAppContext, VisualTestContext, WindowHandle};
 
     use super::*;
+    use crate::workspace::Workspace;
+
+    fn look(editor: &Entity<Editor>, cx: &mut VisualTestContext) -> SelectionLook {
+        cx.update(|window, cx| editor.read(cx).selection_look(window))
+    }
+
+    fn redraws_over_blinks(
+        editor: &Entity<Editor>,
+        blinks: u32,
+        cx: &mut VisualTestContext,
+    ) -> usize {
+        let count = Rc::new(Cell::new(0));
+        let counter = count.clone();
+        let _observer =
+            cx.update(|_, cx| cx.observe(editor, move |_, _| counter.set(counter.get() + 1)));
+        cx.executor().advance_clock(CURSOR_BLINK * blinks);
+        cx.run_until_parked();
+        count.get()
+    }
+
+    #[gpui::test]
+    async fn caret_blinks_only_while_the_window_has_the_keyboard(cx: &mut TestAppContext) {
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::new(Document::new(), window, cx));
+        let editor = workspace.read_with(cx, |workspace, _| workspace.editor().clone());
+        cx.update(|window, cx| {
+            window.activate_window();
+            window.focus(&editor.focus_handle(cx));
+        });
+        cx.run_until_parked();
+        let theme = editor.read_with(cx, |editor, _| editor.theme.clone());
+        assert_eq!(
+            look(&editor, cx),
+            SelectionLook {
+                caret: true,
+                color: theme.selection
+            }
+        );
+        assert!(
+            redraws_over_blinks(&editor, 4, cx) >= 4,
+            "focused window blinks"
+        );
+
+        cx.deactivate_window();
+        assert_eq!(
+            redraws_over_blinks(&editor, 4, cx),
+            0,
+            "background window stays idle"
+        );
+        assert_eq!(
+            look(&editor, cx),
+            SelectionLook {
+                caret: false,
+                color: theme.selection_inactive
+            },
+            "background window hides the caret and grays the selection"
+        );
+
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        assert!(
+            redraws_over_blinks(&editor, 4, cx) >= 4,
+            "blinks again once reactivated"
+        );
+    }
+
+    #[gpui::test]
+    async fn caret_does_not_blink_over_a_selection(cx: &mut TestAppContext) {
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::new(Document::new(), window, cx));
+        let editor = workspace.read_with(cx, |workspace, _| workspace.editor().clone());
+        cx.update(|window, cx| {
+            window.activate_window();
+            window.focus(&editor.focus_handle(cx));
+            editor.update(cx, |editor, cx| {
+                editor.apply(cx, |doc| {
+                    doc.insert("word");
+                    doc.select_all();
+                })
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(redraws_over_blinks(&editor, 4, cx), 0);
+        let theme = editor.read_with(cx, |editor, _| editor.theme.clone());
+        assert_eq!(
+            look(&editor, cx),
+            SelectionLook {
+                caret: false,
+                color: theme.selection
+            },
+            "no caret next to a selection"
+        );
+    }
+
+    #[gpui::test]
+    async fn caret_stops_blinking_when_the_editor_loses_focus(cx: &mut TestAppContext) {
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::new(Document::new(), window, cx));
+        let editor = workspace.read_with(cx, |workspace, _| workspace.editor().clone());
+        cx.update(|window, cx| {
+            window.activate_window();
+            window.focus(&editor.focus_handle(cx));
+        });
+        cx.run_until_parked();
+        cx.update(|window, _| window.blur());
+        cx.run_until_parked();
+        assert_eq!(redraws_over_blinks(&editor, 4, cx), 0);
+        let theme = editor.read_with(cx, |editor, _| editor.theme.clone());
+        assert_eq!(
+            look(&editor, cx),
+            SelectionLook {
+                caret: false,
+                color: theme.selection_inactive
+            }
+        );
+    }
+
+    /// A key window on `text` with the editor focused and the app's key
+    /// bindings, so keystrokes reach the find bar as they do in the app.
+    fn key_window_on(text: &str, cx: &mut TestAppContext) -> (Entity<Editor>, VisualTestContext) {
+        cx.update(crate::bind_keys);
+        let text = text.to_string();
+        let handle =
+            cx.add_window(move |window, cx| Workspace::new(Document::from_text(&text), window, cx));
+        let mut cx = VisualTestContext::from_window(handle.into(), cx);
+        let editor = handle
+            .update(&mut cx, |workspace, window, cx| {
+                window.activate_window();
+                window.focus(&workspace.editor().focus_handle(cx));
+                workspace.editor().clone()
+            })
+            .unwrap();
+        cx.run_until_parked();
+        (editor, cx)
+    }
+
+    /// The colors the editor paints behind the text, by theme name: the
+    /// selection first, then the find highlights.
+    fn painted_highlights(
+        editor: &Entity<Editor>,
+        cx: &mut VisualTestContext,
+    ) -> Vec<&'static str> {
+        cx.update(|window, cx| {
+            let editor = editor.read(cx);
+            let layout = editor.layout.as_ref().unwrap();
+            let theme = &editor.theme;
+            let names = [
+                (theme.selection, "selection"),
+                (theme.selection_inactive, "selection_inactive"),
+                (theme.find_match, "find_match"),
+                (theme.find_current, "find_current"),
+            ];
+            editor
+                .selection_quads(layout, editor.selection_look(window).color)
+                .into_iter()
+                .chain(editor.match_quads(layout))
+                .map(|quad| {
+                    names
+                        .iter()
+                        .find(|(color, _)| quad.background == (*color).into())
+                        .map_or("other", |(_, name)| *name)
+                })
+                .collect()
+        })
+    }
+
+    #[gpui::test]
+    async fn find_field_takes_the_caret_and_done_gives_it_back(cx: &mut TestAppContext) {
+        let (editor, mut cx) = key_window_on("Some text.", cx);
+        let cx = &mut cx;
+        assert!(look(&editor, cx).caret);
+        assert!(redraws_over_blinks(&editor, 4, cx) >= 4, "editor blinks");
+
+        cx.simulate_keystrokes("cmd-f");
+        cx.run_until_parked();
+        assert_eq!(
+            redraws_over_blinks(&editor, 4, cx),
+            0,
+            "no blinking while the find field has the keyboard"
+        );
+        assert!(
+            !look(&editor, cx).caret,
+            "the field's caret is the only one"
+        );
+
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(look(&editor, cx).caret, "caret back in the text");
+        assert!(
+            redraws_over_blinks(&editor, 4, cx) >= 4,
+            "blinks again after Done"
+        );
+    }
+
+    #[gpui::test]
+    async fn find_highlights_keep_their_colors_while_the_field_has_the_keyboard(
+        cx: &mut TestAppContext,
+    ) {
+        let (editor, mut cx) = key_window_on("tern and tern", cx);
+        let cx = &mut cx;
+        cx.simulate_keystrokes("cmd-f");
+        cx.simulate_input("tern");
+        cx.run_until_parked();
+        assert_eq!(
+            editor.read_with(cx, |editor, _| editor.document.selection().range()),
+            0..4
+        );
+        assert_eq!(
+            painted_highlights(&editor, cx),
+            ["find_current", "find_match"],
+            "the selected match shows as the current match, not a gray selection"
+        );
+
+        cx.deactivate_window();
+        assert_eq!(
+            painted_highlights(&editor, cx),
+            ["find_current", "find_match"],
+            "an inactive window keeps the find colors"
+        );
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+
+        cx.simulate_keystrokes("cmd-a");
+        cx.simulate_input("zzz");
+        cx.run_until_parked();
+        assert_eq!(
+            painted_highlights(&editor, cx),
+            ["selection_inactive"],
+            "with no match, the editor's selection grays while the field has the keyboard"
+        );
+
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert_eq!(
+            painted_highlights(&editor, cx),
+            ["selection"],
+            "Done returns the keyboard and the selection's color"
+        );
+        assert!(!look(&editor, cx).caret, "no caret over a selection");
+    }
 
     fn editor_on(text: &str, cx: &mut TestAppContext) -> WindowHandle<Editor> {
         let document = Document::from_text(text);
-        let handle = cx.add_window(|_, cx| Editor::new(document, Theme::light(), cx));
+        let handle = cx.add_window(|window, cx| Editor::new(document, Theme::light(), window, cx));
         cx.run_until_parked();
         handle
     }
@@ -2094,7 +2402,8 @@ mod tests {
         cx.run_until_parked();
         editor
             .read_with(cx, |editor, _| {
-                let quads = editor.selection_quads(editor.layout.as_ref().unwrap());
+                let quads =
+                    editor.selection_quads(editor.layout.as_ref().unwrap(), editor.theme.selection);
                 assert_eq!(only_row(&quads, editor), 1);
             })
             .unwrap();
@@ -2161,7 +2470,8 @@ mod tests {
         cx.run_until_parked();
         editor
             .read_with(cx, |editor, _| {
-                let selection = editor.selection_quads(editor.layout.as_ref().unwrap());
+                let selection =
+                    editor.selection_quads(editor.layout.as_ref().unwrap(), editor.theme.selection);
                 assert_eq!(selection.len(), 1);
                 let bounds = selection[0].bounds;
                 assert_eq!(bounds.left(), selected.left() + px(1.));
