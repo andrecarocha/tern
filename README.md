@@ -71,6 +71,10 @@ The icon is generated from `assets/icon/make-icon.swift`; run
 | Toggle outline | ⌘\\ |
 | Toggle Source / Formatted | ⌘/ |
 | Undo / Redo | ⌘Z / ⇧⌘Z |
+| Hide Tern / Hide Others | ⌘H / ⌥⌘H |
+| Minimize window | ⌘M |
+| Enter or exit full screen | ⌃⌘F |
+| Tern Help | ⌘? |
 
 ## Project layout
 
