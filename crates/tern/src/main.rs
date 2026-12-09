@@ -2,6 +2,7 @@
 
 mod editor;
 mod find_bar;
+mod mac_quit;
 mod theme;
 mod workspace;
 
@@ -63,6 +64,7 @@ fn main() {
     // Finder delivers files as `application:openURLs:`, which has no `App`
     // to work with, so the URLs are queued here and opened from `run`.
     let (url_tx, mut url_rx) = mpsc::unbounded::<Vec<String>>();
+    mac_quit::install();
     let app = Application::new();
     app.on_open_urls(move |urls| {
         url_tx.unbounded_send(urls).ok();
@@ -99,7 +101,17 @@ fn main() {
 
 fn register_app_actions(cx: &mut App) {
     let quitting = Rc::new(Cell::new(false));
-    cx.on_action(move |_: &Quit, cx| quit(quitting.clone(), cx));
+    cx.on_action({
+        let quitting = quitting.clone();
+        move |_: &Quit, cx| quit(quitting.clone(), cx)
+    });
+    let mut appkit_quits = mac_quit::requests();
+    cx.spawn(async move |cx| {
+        while appkit_quits.next().await.is_some() {
+            cx.update(|cx| quit(quitting.clone(), cx)).ok();
+        }
+    })
+    .detach();
     cx.on_action(|_: &NewWindow, cx| open_untitled(cx));
     cx.on_action(|_: &Open, cx| prompt_and_open(cx));
     // A menu action runs inside an update of the active window, and the
@@ -306,8 +318,9 @@ fn quit(quitting: Rc<Cell<bool>>, cx: &mut App) {
         return;
     }
     cx.spawn(async move |cx| {
-        if !settle_unsaved(cx, |cx| cx.quit()).await {
+        if !settle_unsaved(cx, mac_quit::quit).await {
             quitting.set(false);
+            mac_quit::cancel();
         }
     })
     .detach();
@@ -724,6 +737,7 @@ fn menus() -> Vec<Menu> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
     use std::time::Duration;
 
     use gpui::{EntityInputHandler, Task, TestAppContext};
@@ -986,6 +1000,269 @@ mod tests {
         assert_eq!(snapshots(&recovery), ["a", "b"], "after the cancelled quit");
         cx.update(|cx| cx.shutdown());
         assert_eq!(snapshots(&recovery), ["a", "b"], "after the quit flush");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Every reply Tern sent AppKit, each with the snapshots on disk as it was sent.
+    type Replies = Rc<RefCell<Vec<(bool, Vec<String>)>>>;
+
+    /// App actions registered, autosave on, and one dirty, snapshotted window
+    /// per name, typed with the name's first letter.
+    fn quit_scene(
+        test: &str,
+        names: &[&str],
+        cx: &mut TestAppContext,
+    ) -> (PathBuf, Vec<PathBuf>, PathBuf, Replies) {
+        let (dir, files) = scratch(test, names);
+        let recovery = dir.join("recovery");
+        cx.update(|cx| {
+            bind_keys(cx);
+            register_app_actions(cx);
+            enable_recovery(recovery.clone(), cx)
+        })
+        .unwrap();
+        for (path, name) in files.iter().zip(names) {
+            let handle = open(path, cx);
+            type_text(handle, &name[..1], cx);
+        }
+        cx.executor().advance_clock(Duration::from_secs(2));
+        let replies = Replies::default();
+        mac_quit::on_reply({
+            let (replies, recovery) = (replies.clone(), recovery.clone());
+            move |terminate| replies.borrow_mut().push((terminate, snapshots(&recovery)))
+        });
+        (dir, files, recovery, replies)
+    }
+
+    /// Quit the way the Dock's Quit or a logout does: AppKit asks gpui's app
+    /// delegate, which must hold the quit until Tern replies.
+    fn appkit_quit(cx: &mut TestAppContext) {
+        assert_eq!(
+            mac_quit::appkit_asks_to_terminate(),
+            mac_quit::TERMINATE_LATER
+        );
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn appkit_quit_dont_save_removes_the_snapshot_before_replying_yes(cx: &mut TestAppContext) {
+        let (dir, _, recovery, replies) = quit_scene("appkit-dont-save", &["a.md"], cx);
+        assert_eq!(snapshots(&recovery), ["a"]);
+
+        appkit_quit(cx);
+        answer("a.md", "Don’t Save", cx);
+        assert_eq!(*replies.borrow(), [(true, vec![])]);
+        cx.update(|cx| cx.shutdown());
+        assert!(
+            snapshots(&recovery).is_empty(),
+            "the quit flush wrote it back"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[gpui::test]
+    fn appkit_quit_save_writes_the_file_and_its_snapshot_is_gone_when_replying_yes(
+        cx: &mut TestAppContext,
+    ) {
+        let (dir, files, recovery, replies) = quit_scene("appkit-save", &["a.md"], cx);
+
+        appkit_quit(cx);
+        answer("a.md", "Save", cx);
+        assert_eq!(*replies.borrow(), [(true, vec![])]);
+        assert_eq!(std::fs::read_to_string(&files[0]).unwrap(), "a");
+        cx.update(|cx| cx.shutdown());
+        assert!(snapshots(&recovery).is_empty());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[gpui::test]
+    fn appkit_quit_cancel_replies_no_keeps_every_snapshot_and_asks_next_time(
+        cx: &mut TestAppContext,
+    ) {
+        let (dir, _, recovery, replies) = quit_scene("appkit-cancel", &["a.md", "b.md"], cx);
+
+        appkit_quit(cx);
+        answer("a.md", "Don’t Save", cx);
+        answer("b.md", "Cancel", cx);
+        assert_eq!(*replies.borrow(), [(false, vec!["a".into(), "b".into()])]);
+        assert!(!cx.has_pending_prompt());
+
+        appkit_quit(cx);
+        answer("a.md", "Cancel", cx);
+        assert_eq!(replies.borrow().len(), 2);
+        cx.update(|cx| cx.shutdown());
+        assert_eq!(snapshots(&recovery), ["a", "b"], "after the quit flush");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[gpui::test]
+    fn appkit_quit_asks_before_overwriting_an_outside_change(cx: &mut TestAppContext) {
+        let (dir, files, recovery, replies) = quit_scene("appkit-changed-on-disk", &["a.md"], cx);
+        std::fs::write(&files[0], "from another app").unwrap();
+        let changed = "“a.md” has been changed by another application.";
+
+        appkit_quit(cx);
+        answer("a.md", "Save", cx);
+        answer(changed, "Cancel", cx);
+        assert_eq!(*replies.borrow(), [(false, vec!["a".into()])]);
+        assert_eq!(
+            std::fs::read_to_string(&files[0]).unwrap(),
+            "from another app"
+        );
+
+        appkit_quit(cx);
+        answer("a.md", "Save", cx);
+        answer(changed, "Overwrite", cx);
+        assert_eq!(replies.borrow()[1], (true, vec![]));
+        assert_eq!(std::fs::read_to_string(&files[0]).unwrap(), "a");
+        cx.update(|cx| cx.shutdown());
+        assert!(snapshots(&recovery).is_empty());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[gpui::test]
+    fn appkit_quit_replies_no_when_the_save_fails(cx: &mut TestAppContext) {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, _, recovery, replies) = quit_scene("appkit-save-fails", &["a.md"], cx);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        appkit_quit(cx);
+        answer("a.md", "Save", cx);
+        answer("The document could not be saved.", "OK", cx);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(*replies.borrow(), [(false, vec!["a".into()])]);
+        assert!(!cx.has_pending_prompt());
+        assert_eq!(snapshots(&recovery), ["a"]);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Quit by ⌘Q or the menu's Quit Tern, and check it asks once. The
+    /// `terminate:` that the quit then sends reaches the delegate, which must
+    /// let it through without asking again.
+    fn quit_asks_once(test: &str, from_menu: bool, cx: &mut TestAppContext) {
+        let (dir, _, recovery, replies) = quit_scene(test, &["a.md"], cx);
+        let a = cx.update(|cx| workspaces(cx).next().unwrap());
+        if from_menu {
+            cx.dispatch_action(a.into(), Quit);
+        } else {
+            cx.simulate_keystrokes(a.into(), "cmd-q");
+        }
+        cx.run_until_parked();
+        answer("a.md", "Don’t Save", cx);
+        assert!(snapshots(&recovery).is_empty());
+
+        assert_eq!(
+            mac_quit::appkit_asks_to_terminate(),
+            mac_quit::TERMINATE_NOW,
+            "the quit's own terminate: asked again"
+        );
+        cx.run_until_parked();
+        assert!(!cx.has_pending_prompt());
+        assert!(replies.borrow().is_empty(), "no AppKit quit was waiting");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[gpui::test]
+    fn cmd_q_asks_once(cx: &mut TestAppContext) {
+        quit_asks_once("quit-once-key", false, cx);
+    }
+
+    #[gpui::test]
+    fn quit_tern_menu_asks_once(cx: &mut TestAppContext) {
+        quit_asks_once("quit-once-menu", true, cx);
+    }
+
+    #[gpui::test]
+    fn an_appkit_quit_during_a_cmd_q_prompt_waits_for_dont_save(cx: &mut TestAppContext) {
+        let (dir, _, recovery, replies) = quit_scene("integ-cmdq-appkit-ds", &["a.md"], cx);
+        let a = cx.update(|cx| workspaces(cx).next().unwrap());
+        cx.simulate_keystrokes(a.into(), "cmd-q");
+        cx.run_until_parked();
+        assert!(cx.has_pending_prompt());
+        appkit_quit(cx);
+        answer("a.md", "Don’t Save", cx);
+        assert!(!cx.has_pending_prompt(), "second prompt");
+        assert_eq!(*replies.borrow(), [(true, vec![])]);
+        cx.update(|cx| cx.shutdown());
+        assert!(snapshots(&recovery).is_empty());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[gpui::test]
+    fn an_appkit_quit_during_a_cmd_q_prompt_is_cancelled_with_it(cx: &mut TestAppContext) {
+        let (dir, _, recovery, replies) = quit_scene("integ-cmdq-appkit-c", &["a.md"], cx);
+        let a = cx.update(|cx| workspaces(cx).next().unwrap());
+        cx.simulate_keystrokes(a.into(), "cmd-q");
+        cx.run_until_parked();
+        appkit_quit(cx);
+        answer("a.md", "Cancel", cx);
+        assert!(!cx.has_pending_prompt());
+        assert_eq!(*replies.borrow(), [(false, vec!["a".to_string()])]);
+        cx.simulate_keystrokes(a.into(), "cmd-q");
+        cx.run_until_parked();
+        answer("a.md", "Don’t Save", cx);
+        assert_eq!(replies.borrow().len(), 1, "a reply nobody waited for");
+        assert_eq!(
+            mac_quit::appkit_asks_to_terminate(),
+            mac_quit::TERMINATE_NOW
+        );
+        assert!(snapshots(&recovery).is_empty());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[gpui::test]
+    fn a_repeated_appkit_quit_asks_once_and_replies_once(cx: &mut TestAppContext) {
+        let (dir, _, recovery, replies) = quit_scene("integ-double-appkit", &["a.md", "b.md"], cx);
+        appkit_quit(cx);
+        appkit_quit(cx);
+        answer("a.md", "Don’t Save", cx);
+        appkit_quit(cx);
+        answer("b.md", "Don’t Save", cx);
+        assert!(!cx.has_pending_prompt());
+        assert_eq!(*replies.borrow(), [(true, vec![])]);
+        cx.update(|cx| cx.shutdown());
+        assert!(snapshots(&recovery).is_empty());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[gpui::test]
+    fn an_appkit_quit_while_a_close_sheet_is_up_is_refused(cx: &mut TestAppContext) {
+        let (dir, _, recovery, replies) = quit_scene("integ-close-sheet", &["a.md"], cx);
+        let a = cx.update(|cx| workspaces(cx).next().unwrap());
+        cx.dispatch_action(a.into(), CloseWindow);
+        cx.run_until_parked();
+        assert!(cx.has_pending_prompt());
+        appkit_quit(cx);
+        assert_eq!(*replies.borrow(), [(false, vec!["a".to_string()])]);
+        answer("a.md", "Cancel", cx);
+        assert_eq!(replies.borrow().len(), 1);
+        appkit_quit(cx);
+        answer("a.md", "Don’t Save", cx);
+        assert_eq!(replies.borrow()[1], (true, vec![]));
+        assert!(snapshots(&recovery).is_empty());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[gpui::test]
+    fn an_appkit_quit_with_no_windows_replies_yes(cx: &mut TestAppContext) {
+        let (dir, _, _, replies) = quit_scene("integ-no-windows", &[], cx);
+        appkit_quit(cx);
+        assert!(!cx.has_pending_prompt());
+        assert_eq!(*replies.borrow(), [(true, vec![])]);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[gpui::test]
+    fn quit_tern_during_an_appkit_quit_adds_no_second_prompt(cx: &mut TestAppContext) {
+        let (dir, _, _, replies) = quit_scene("appkit-then-menu", &["a.md"], cx);
+        let a = cx.update(|cx| workspaces(cx).next().unwrap());
+
+        appkit_quit(cx);
+        cx.dispatch_action(a.into(), Quit);
+        cx.run_until_parked();
+        answer("a.md", "Don’t Save", cx);
+        assert!(!cx.has_pending_prompt());
+        assert_eq!(*replies.borrow(), [(true, vec![])]);
         std::fs::remove_dir_all(dir).ok();
     }
 

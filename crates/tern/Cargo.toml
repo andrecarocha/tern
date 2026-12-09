@@ -19,6 +19,7 @@ futures.workspace = true
 log.workspace = true
 unicode-segmentation.workspace = true
 url.workspace = true
+objc2.workspace = true
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }

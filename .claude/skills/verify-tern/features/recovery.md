@@ -6,7 +6,7 @@ Tern writes each window's unsaved text to a recovery folder about 2 seconds afte
 
 - An edit is snapshotted within 2 s. Steady typing still snapshots every 2 s, because later keystrokes don't restart the timer.
 - A crash or force quit (SIGKILL) loses at most the last 2 s of typing.
-- A quit AppKit starts itself (Dock menu Quit, logout, `NSRunningApplication.terminate`) writes a final snapshot of every unsaved window. It doesn't prompt yet, which is a known gap (see `app-lifecycle.md`).
+- A quit AppKit starts itself (Dock menu Quit, logout, `NSRunningApplication.terminate`) asks about unsaved changes like ⌘Q (see `app-lifecycle.md`). Don't Save and Save leave no snapshot for that window, Cancel keeps every snapshot, and a quit that goes ahead writes a final snapshot of any window still unsaved.
 - At launch, one unsaved window per snapshot, then one alert: "Tern recovered unsaved changes to “doc.md”." or "… to N documents."
 - A snapshot launch can't read, lock or move stays on disk for the next launch. The alert's detail ends with "N more unsaved documents couldn’t be reopened now. Tern keeps them and tries again at the next launch." If those are the only snapshots, a Warning alert says "Tern couldn’t reopen N unsaved documents." (or "an unsaved document") with the same retry sentence. To drive it, `chmod 500 $RUN/recovery` between `crash` and `relaunch`, then `chmod 700` it and `relaunch` again to get them back.
 - Opening a recovered file (Finder or the command line) activates its recovered window instead of opening a second one. That includes a window bound to a file that was deleted before the crash, and the file stays missing until the user saves.
@@ -17,7 +17,7 @@ Tern writes each window's unsaved text to a recovery folder about 2 seconds afte
 
 ## How to get to it (user POV)
 
-Type, then lose the app without saving (crash, force quit, power loss, Dock Quit). Launch Tern again.
+Type, then lose the app without saving (crash, force quit, power loss). Launch Tern again.
 
 ## Driving it with tern-drive
 
@@ -37,7 +37,7 @@ shasum $RUN/doc.md             # unchanged
 
 Return dismisses the alert without typing into the editor. The restored windows sit on top of each other, so capture the one behind with `screencapture -x -o -l <window id from winid>`. ⌘W on the Untitled window, then `$D click 550 437` (Don't Save on a 1100×780 window), removes its snapshot. ⌘S in the file-backed window writes the edit (`$D text`) and empties the folder (`$D snapshots`). For ⌘Q, Don't Save quits and leaves the folder empty.
 
-For the AppKit quit, type, then send `terminate` to your own PID only, within 2 s so the timer can't be what wrote the snapshot:
+For the AppKit quit (Dock Quit, logout), type, then send `terminate` to your own PID only. Tern shows the same unsaved-changes sheet as ⌘Q. Don't Save or Save quits and leaves the folder empty. Cancel keeps the snapshot and Tern keeps running:
 
 ```sh
 osascript -l JavaScript -e "ObjC.import('AppKit'); \$.NSRunningApplication.runningApplicationWithProcessIdentifier($(cat $RUN/tern.pid)).terminate"

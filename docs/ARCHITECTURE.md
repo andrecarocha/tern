@@ -9,6 +9,7 @@ those goals.
 ```
 ┌─────────────────────────────── tern (app) ───────────────────────────────┐
 │ main.rs       app startup, menus, keybindings, opening windows           │
+│ mac_quit.rs   save prompt for quits AppKit starts (Dock, logout)         │
 │ workspace.rs  one window: titlebar, outline sidebar, status bar, saving  │
 │ find_bar.rs   find bar: query field (with IME), count, step buttons      │
 │ editor.rs     Editor view + EditorElement (layout, paint, input, IME)    │
@@ -137,16 +138,25 @@ release) times find highlights on a 200 KB line.
   about), or `Cancel`. A second request while the sheet is up resolves to
   `Cancel` instead of stacking a sheet. ⌘W and the close button close unless
   the outcome is `Cancel`.
-- **Quitting.** ⌘Q runs `settle_unsaved`, which asks each dirty window in turn
-  and records each Don't Save with its version. It then rescans every window,
-  including ones opened meanwhile, and asks again about any dirty document
-  not discarded at its current version. This catches edits made in another
-  window while a sheet was up. The final clean scan and `cx.quit()` run in one
-  update, so no edit can land between them. Any Cancel aborts the whole quit.
-- **Known gap.** GPUI doesn't implement `applicationShouldTerminate:`, so a
-  quit that AppKit starts itself (Dock menu Quit, logging out) skips the
-  prompt. The quit flush below still keeps the unsaved text, even if the
-  recovery folder was deleted.
+- **Quitting.** ⌘Q and every quit that AppKit starts run `settle_unsaved`,
+  which asks each dirty window in turn and records each Don't Save with its
+  version. It then rescans every window, including ones opened meanwhile, and
+  asks again about any dirty document not discarded at its current version.
+  This catches edits made in another window while a sheet was up. The final
+  clean scan and `mac_quit::quit` run in one update, so no edit can land
+  between them. Any Cancel aborts the whole quit.
+- **Quits that AppKit starts.** The Dock menu's Quit, logging out, restarting
+  and quit Apple Events ask the app delegate's `applicationShouldTerminate:`,
+  which GPUI 0.2.2 doesn't implement. `mac_quit.rs` adds it at launch. It
+  answers `NSTerminateLater`, runs the ⌘Q flow, and then replies to AppKit
+  with YES, or with NO after a Cancel. AppKit waits for that reply. After the
+  flow settles, the `terminate:` that `cx.quit()` sends goes straight
+  through, so ⌘Q asks only once. `settle_unsaved` removes the Don't Save
+  snapshots in the update that ends the flow, before the reply is sent, and
+  the reply YES makes AppKit send `applicationWillTerminate:`, which runs the
+  quit flush below. If no one listens for the request, it answers
+  `NSTerminateNow` rather than hang the quit. Delete `mac_quit.rs` when GPUI
+  adds the hook.
 - **Crash recovery.** Each window owns a `RecoverySlot` in the recovery
   folder (`~/Library/Application Support/Tern/Recovery`, or
   `TERN_RECOVERY_DIR`). About 2 s after an edit, the window clones its rope
@@ -155,7 +165,7 @@ release) times find highlights on a 200 KB line.
   also writes synchronously from `on_app_quit`, which runs before gpui drops
   the windows. A successful save discards the snapshot. Don't Save discards
   it only when it takes effect: when the window closes, or at the end of
-  `settle_unsaved` just before the quit, so a cancelled ⌘Q keeps every
+  `settle_unsaved` just before the quit, so a cancelled quit keeps every
   window covered. Each slot keeps a floor, the highest version written or
   discarded, and a write lands only above it. The rename and the unlink take
   the same lock, so a background write that finishes late can never bring
