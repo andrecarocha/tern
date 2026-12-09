@@ -996,8 +996,10 @@ pub struct Recovered {
 /// Why a recovered document came back as an unbound "(recovered)" copy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CopyReason {
-    /// The file changed or went missing since the document last opened or
-    /// saved it.
+    /// The file isn't as the snapshot left it: it changed since the document
+    /// last opened or saved it, it was deleted after the snapshot or appeared
+    /// after one that found it gone, or it couldn't be checked at launch. A
+    /// file already gone at the snapshot and still gone at launch binds.
     FileChanged,
     /// A newer recovered snapshot whose file is unchanged is bound to it.
     NewerSnapshot,
@@ -1399,13 +1401,20 @@ mod tests {
         padded.push(b'x');
         let mut bad_magic = valid.clone();
         bad_magic[14] = b'3';
-        let bad: [(&str, Vec<u8>); 8] = [
+        let bad: [(&str, Vec<u8>); 12] = [
             ("truncated", valid[..valid.len() - 1].to_vec()),
             ("padded", padded),
             ("bad-magic", bad_magic),
-            ("bad-counts", [MAGIC, b"0 x\nabc"].concat()),
-            ("not-utf8", [MAGIC, b"0 3\nca\xe9"].concat()),
-            ("relative", [MAGIC, b"8 4\nnotes.mdtext"].concat()),
+            ("bad-counts", [MAGIC, b"0 x -\nabc"].concat()),
+            ("not-utf8", [MAGIC, b"0 3 -\nca\xe9"].concat()),
+            ("relative", [MAGIC, b"8 4 -\nnotes.mdtext"].concat()),
+            ("extra-field", [MAGIC, b"0 1 - x\nv"].concat()),
+            ("bad-binding", [MAGIC, b"0 1 bound\nv"].concat()),
+            ("long-stamp", [MAGIC, b"0 1 1:2:3:4:5\nv"].concat()),
+            (
+                "missing-no-colon",
+                [MAGIC, b"0 1 missing1:2:3:4\nv"].concat(),
+            ),
             // Version 1 bound a snapshot to the file as it was at snapshot time.
             ("version-1", b"tern-recovery 1\n0 2 -\nv1".to_vec()),
             (
@@ -1416,7 +1425,7 @@ mod tests {
         for (name, bytes) in &bad {
             fs::write(dir.join(format!("{name}{SUFFIX}")), bytes).unwrap();
         }
-        for (name, bytes) in &bad[6..] {
+        for (name, bytes) in &bad[10..] {
             let current = [MAGIC, &bytes[MAGIC.len()..]].concat();
             assert!(
                 decode(&current).is_some(),
@@ -1911,14 +1920,21 @@ mod tests {
         renumbered.extend_from_slice(&bytes[header_end..]);
         fs::write(&snapshot, renumbered).unwrap();
 
-        assert_eq!(
-            reopened(&recovery),
-            [(
-                "note.md".to_owned(),
-                Some(file),
-                "unsaved on disk".to_owned()
-            )]
-        );
+        let [
+            Recovered {
+                mut document, copy, ..
+            },
+        ] = <[Recovered; 1]>::try_from(RecoveryStore::new(&recovery).recover().unwrap().recovered)
+            .ok()
+            .unwrap();
+        assert_eq!(copy, None);
+        assert_eq!(document.path(), Some(file.as_path()));
+        assert_eq!(document.text(), "unsaved on disk");
+        document.insert("more ");
+        document
+            .save()
+            .expect("the file is unchanged, so ⌘S writes it without asking");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "more unsaved on disk");
         fs::remove_dir_all(dir).ok();
     }
 
@@ -1952,6 +1968,83 @@ mod tests {
                 "more unsaved on disk".to_owned()
             )]
         );
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_recovered_copy_of_a_missing_file_stays_a_copy_after_another_crash() {
+        let dir = folder("missing-copy-again");
+        let file = dir.join("note.md");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&file, "on disk").unwrap();
+        let recovery = dir.join("recovery");
+        let store = RecoveryStore::new(&recovery);
+        assert!(
+            store
+                .slot()
+                .capture(&open_edited(&file))
+                .unwrap()
+                .write()
+                .unwrap()
+        );
+        drop(store);
+        fs::remove_file(&file).unwrap();
+
+        let store = RecoveryStore::new(&recovery);
+        let Recovered {
+            mut document,
+            slot,
+            copy,
+        } = store.recover().unwrap().recovered.remove(0);
+        assert_eq!(copy, Some(CopyReason::FileChanged));
+        assert_eq!(document.path(), None);
+        document.insert("more ");
+        assert!(!file.exists());
+        assert!(slot.capture(&document).unwrap().write().unwrap());
+        drop((store, slot));
+
+        assert_eq!(
+            reopened(&recovery),
+            [(
+                "note.md (recovered)".to_owned(),
+                None,
+                "more unsaved on disk".to_owned()
+            )]
+        );
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_missing_file_that_cannot_be_checked_at_launch_opens_a_recovered_copy() {
+        let dir = folder("unchecked-at-launch");
+        let parent = dir.join("docs");
+        fs::create_dir_all(&parent).unwrap();
+        let file = parent.join("note.md");
+        fs::write(&file, "on disk").unwrap();
+        let document = open_edited(&file);
+        fs::remove_file(&file).unwrap();
+        let store = RecoveryStore::new(dir.join("recovery"));
+        assert!(store.slot().capture(&document).unwrap().write().unwrap());
+        drop(store);
+        fs::remove_dir_all(&parent).unwrap();
+        fs::write(&parent, "a file where the folder was").unwrap();
+        assert_eq!(
+            fs::metadata(&file).unwrap_err().kind(),
+            io::ErrorKind::NotADirectory
+        );
+
+        let [found] = <[Recovered; 1]>::try_from(
+            RecoveryStore::new(dir.join("recovery"))
+                .recover()
+                .unwrap()
+                .recovered,
+        )
+        .ok()
+        .unwrap();
+        assert_eq!(found.document.title(), "note.md (recovered)");
+        assert_eq!(found.document.path(), None);
+        assert_eq!(found.copy, Some(CopyReason::FileChanged));
         fs::remove_dir_all(dir).ok();
     }
 

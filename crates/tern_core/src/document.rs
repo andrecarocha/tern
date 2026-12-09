@@ -131,9 +131,9 @@ pub struct Document {
     selection: Selection,
     history: History,
     path: Option<PathBuf>,
-    /// For a recovered document whose file changed or vanished after the
-    /// snapshot: that file. It names the window and seeds Save As; ⌘S never
-    /// writes it.
+    /// For a document recovered as an unbound "(recovered)" copy, for any
+    /// `CopyReason`: the file it came from. It names the window and seeds
+    /// Save As; ⌘S never writes it.
     recovered_from: Option<PathBuf>,
     disk: Option<DiskStamp>,
     /// Incremented on every content change; lets views cache derived data.
