@@ -277,7 +277,14 @@ pub fn analyze(text: &str) -> (Vec<Span>, Structure) {
         match &event {
             Event::Text(t) | Event::Code(t) => {
                 if let Some(heading) = &mut heading {
-                    heading.title.push_str(t);
+                    // Entities like `&#10;` decode to line breaks; the sidebar
+                    // rows are fixed height, so a title must stay on one line.
+                    heading.title.extend(t.chars().map(|c| match c {
+                        '\n' | '\r' | '\u{0B}' | '\u{0C}' | '\u{85}' | '\u{2028}' | '\u{2029}' => {
+                            ' '
+                        }
+                        c => c,
+                    }));
                 }
             }
             Event::SoftBreak | Event::HardBreak => {
@@ -878,6 +885,14 @@ pub fn outline(text: &str) -> Vec<OutlineItem> {
     analyze(text).1.headings
 }
 
+/// Index of the heading whose section holds `offset`: the last heading that
+/// starts at or before it. `outline` must be in document order.
+pub fn heading_at(outline: &[OutlineItem], offset: usize) -> Option<usize> {
+    outline
+        .partition_point(|item| item.offset <= offset)
+        .checked_sub(1)
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Stats {
     pub words: usize,
@@ -1294,6 +1309,48 @@ mod tests {
         for text in ["Foo\nbar\n===\n", "Foo  \nbar\n===\n", "Foo\\\nbar\n===\n"] {
             assert_eq!(outline(text)[0].title, "Foo bar", "{text:?}");
         }
+    }
+
+    #[test]
+    fn outline_titles_stay_on_one_line() {
+        let items = outline("# a&#10;b&#13;c\n\n## d&#x2028;e\n");
+        assert_eq!(items[0].title, "a b c");
+        assert_eq!(items[1].title, "d e");
+        let items = outline("# f&#11;g&#12;h&#x85;i&#x2029;j\n");
+        assert_eq!(items[0].title, "f g h i j");
+    }
+
+    #[test]
+    fn outline_title_after_front_matter_folds_breaks_and_break_entities() {
+        let text = "---\ntitle: x\n---\n\nFoo&#10;x\nbar  \nbaz\n===\n";
+        let items = outline(text);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].title, "Foo x bar baz");
+        assert_eq!(items[0].offset, text.find("Foo").unwrap());
+    }
+
+    #[test]
+    fn caret_in_front_matter_has_no_current_heading() {
+        let items = outline(FRONT);
+        assert_eq!(heading_at(&items, FRONT.find("Hello").unwrap()), None);
+        assert_eq!(heading_at(&items, FRONT.find("---\n\n").unwrap()), None);
+        assert_eq!(heading_at(&items, FRONT.find("# Real").unwrap()), Some(0));
+        assert_eq!(heading_at(&items, FRONT.len()), Some(0));
+    }
+
+    #[test]
+    fn heading_at_finds_the_section_holding_the_offset() {
+        let text = "intro\n\n# One\n\nbody\n\n## Two\n\nend\n";
+        let items = outline(text);
+        let one = text.find("# One").unwrap();
+        let two = text.find("## Two").unwrap();
+        assert_eq!(heading_at(&items, 0), None, "before the first heading");
+        assert_eq!(heading_at(&items, one), Some(0));
+        assert_eq!(heading_at(&items, text.find("body").unwrap()), Some(0));
+        assert_eq!(heading_at(&items, two - 1), Some(0));
+        assert_eq!(heading_at(&items, two), Some(1));
+        assert_eq!(heading_at(&items, text.len()), Some(1));
+        assert_eq!(heading_at(&[], 5), None);
     }
 
     #[test]

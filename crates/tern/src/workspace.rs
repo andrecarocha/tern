@@ -1,12 +1,13 @@
 //! A document window: transparent titlebar, outline sidebar, editor, and
 //! status bar.
 
+use std::ops::Range;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use gpui::{
-    App, Context, Entity, FocusHandle, Focusable, PromptButton, PromptLevel, Subscription, Task,
-    Window, div, prelude::*, px,
+    App, Context, Div, Entity, FocusHandle, Focusable, PromptButton, PromptLevel, Stateful,
+    Subscription, Task, Window, div, prelude::*, px, uniform_list,
 };
 use tern_core::SaveError;
 use tern_core::markdown::{self, Stats};
@@ -474,22 +475,18 @@ impl Workspace {
     }
 
     fn render_outline(&self, cx: &Context<Self>) -> impl IntoElement {
-        let editor = self.editor.read(cx);
-        let outline = editor.outline();
-        let cursor = editor.document().selection().head;
-        let current = outline.iter().rposition(|item| item.offset <= cursor);
-        let min_level = outline.iter().map(|i| i.level).min().unwrap_or(1);
+        let outline_len = self.editor.read(cx).outline().len();
 
         div()
-            .id("outline")
             .w(px(SIDEBAR_WIDTH))
             .flex_none()
             .h_full()
-            .overflow_y_scroll()
+            .flex()
+            .flex_col()
             .bg(self.theme.sidebar_background)
             .border_r_1()
             .border_color(self.theme.border)
-            .py_3()
+            .pt_3()
             .child(
                 div()
                     .px_4()
@@ -498,18 +495,44 @@ impl Workspace {
                     .text_color(self.theme.text_muted)
                     .child("OUTLINE"),
             )
-            .when(outline.is_empty(), |el| {
-                el.child(
-                    div()
-                        .px_4()
-                        .text_size(px(13.))
-                        .text_color(self.theme.syntax)
-                        .child("Headings appear here"),
-                )
+            .map(|el| {
+                if outline_len == 0 {
+                    el.child(
+                        div()
+                            .px_4()
+                            .text_size(px(13.))
+                            .text_color(self.theme.syntax)
+                            .child("Headings appear here"),
+                    )
+                } else {
+                    el.child(
+                        uniform_list(
+                            "outline",
+                            outline_len,
+                            cx.processor(Self::render_outline_rows),
+                        )
+                        .flex_1(),
+                    )
+                }
             })
-            .children(outline.iter().enumerate().map(|(ix, item)| {
+    }
+
+    fn render_outline_rows(
+        &mut self,
+        range: Range<usize>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<Stateful<Div>> {
+        let editor = self.editor.read(cx);
+        let outline = editor.outline();
+        let cursor = editor.document().selection().head;
+        let current = markdown::heading_at(outline, cursor);
+        let min_level = outline.iter().map(|i| i.level).min().unwrap_or(1);
+        let theme = &self.theme;
+        range
+            .map(|ix| {
+                let item = &outline[ix];
                 let offset = item.offset;
-                let is_current = Some(ix) == current;
                 let indent = px(16. + 12. * (item.level - min_level) as f32);
                 div()
                     .id(ix)
@@ -521,19 +544,20 @@ impl Workspace {
                     .whitespace_nowrap()
                     .text_ellipsis()
                     .cursor_pointer()
-                    .text_color(if is_current {
-                        self.theme.accent
+                    .text_color(if Some(ix) == current {
+                        theme.accent
                     } else {
-                        self.theme.text
+                        theme.text
                     })
-                    .hover(|s| s.bg(self.theme.hover))
+                    .hover(|s| s.bg(theme.hover))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.editor
                             .update(cx, |editor, cx| editor.jump_to(offset, cx));
                         window.focus(&this.editor.focus_handle(cx));
                     }))
                     .child(item.title.clone())
-            }))
+            })
+            .collect()
     }
 
     fn render_status_bar(&self, cx: &Context<Self>) -> impl IntoElement {

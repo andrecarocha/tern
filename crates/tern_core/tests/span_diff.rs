@@ -24,9 +24,12 @@
 //! length. Every generated document is also checked that way with front
 //! matter put in front of it.
 //!
-//! The outline and word count must equal HEAD's with two deliberate
-//! differences: both read only the text after any front matter, and a line
-//! break inside a heading adds a space to its title.
+//! The outline and word count must equal HEAD's with deliberate
+//! differences: both read only the text after any front matter, a line
+//! break inside a heading adds a space to its title, and a line-break
+//! character decoded from an entity in a title becomes a space. The corpus
+//! has no such entity heading; `outline_titles_stay_on_one_line` in
+//! `markdown.rs` covers that rule.
 //!
 //! This test shares `analyze`'s reading of event ranges; `shown_oracle.rs`
 //! checks the Formatted view against pulldown's strings independently.
