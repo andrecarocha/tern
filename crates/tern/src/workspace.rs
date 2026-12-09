@@ -10,10 +10,12 @@ use gpui::{
 use tern_core::SaveError;
 use tern_core::markdown::{self, OutlineItem, Stats};
 
-use crate::editor::{Editor, EditorEvent, ViewMode};
+use crate::editor::{Editor, EditorEvent, FindStep, ViewMode};
+use crate::find_bar::FindBar;
 use crate::theme::{Theme, fonts};
 use crate::{
-    CloseWindow, Minimize, Save, SaveAs, ToggleFullScreen, ToggleOutline, ToggleView, Zoom,
+    CloseFind, CloseWindow, Find, FindNext, FindPrevious, Minimize, Save, SaveAs, ToggleFullScreen,
+    ToggleOutline, ToggleView, Zoom,
 };
 
 const TITLEBAR_HEIGHT: f32 = 38.;
@@ -32,6 +34,8 @@ pub enum CloseOutcome {
 
 pub struct Workspace {
     editor: Entity<Editor>,
+    find_bar: Entity<FindBar>,
+    show_find: bool,
     theme: Theme,
     show_outline: bool,
     outline: Vec<OutlineItem>,
@@ -50,6 +54,7 @@ impl Workspace {
     pub fn new(document: tern_core::Document, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let theme = Theme::for_appearance(window.appearance());
         let editor = cx.new(|cx| Editor::new(document, theme.clone(), cx));
+        let find_bar = cx.new(|cx| FindBar::new(editor.clone(), theme.clone(), cx));
 
         let subscriptions = vec![
             cx.subscribe_in(&editor, window, |this, _, event, window, cx| match event {
@@ -61,6 +66,8 @@ impl Workspace {
             cx.observe_window_appearance(window, |this, window, cx| {
                 this.theme = Theme::for_appearance(window.appearance());
                 let theme = this.theme.clone();
+                this.find_bar
+                    .update(cx, |bar, cx| bar.set_theme(theme.clone(), cx));
                 this.editor
                     .update(cx, |editor, cx| editor.set_theme(theme, cx));
                 cx.notify();
@@ -74,6 +81,8 @@ impl Workspace {
 
         let mut this = Self {
             editor,
+            find_bar,
+            show_find: false,
             theme,
             show_outline: true,
             outline: Vec::new(),
@@ -291,6 +300,40 @@ impl Workspace {
         })
     }
 
+    /// ⌘F: show the find bar and focus its field, with any earlier query
+    /// selected.
+    fn find(&mut self, _: &Find, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_find = true;
+        self.find_bar
+            .update(cx, |bar, cx| bar.show(true, window, cx));
+        cx.notify();
+    }
+
+    /// ⌘G and ⇧⌘G, from the editor or the field. With the bar closed they
+    /// reopen it on the last query; with no query they focus the field.
+    fn find_step(&mut self, step: FindStep, window: &mut Window, cx: &mut Context<Self>) {
+        let has_query = !self.find_bar.read(cx).query().is_empty();
+        if !self.show_find || !has_query {
+            self.show_find = true;
+            self.find_bar
+                .update(cx, |bar, cx| bar.show(!has_query, window, cx));
+        }
+        if has_query {
+            self.editor
+                .update(cx, |editor, cx| editor.find_step(step, window, cx));
+        }
+        cx.notify();
+    }
+
+    /// Esc in the field, or Done: hide the bar and its highlights, and put
+    /// the caret back in the text, keeping the found match selected.
+    fn close_find(&mut self, _: &CloseFind, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_find = false;
+        self.editor.update(cx, |editor, cx| editor.end_find(cx));
+        window.focus(&self.editor.focus_handle(cx));
+        cx.notify();
+    }
+
     fn set_view_mode(&mut self, mode: ViewMode, window: &mut Window, cx: &mut Context<Self>) {
         self.editor
             .update(cx, |editor, cx| editor.set_view_mode(mode, cx));
@@ -467,6 +510,14 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::save))
             .on_action(cx.listener(Self::save_as))
             .on_action(cx.listener(Self::close_window))
+            .on_action(cx.listener(Self::find))
+            .on_action(cx.listener(Self::close_find))
+            .on_action(cx.listener(|this, _: &FindNext, window, cx| {
+                this.find_step(FindStep::Next, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &FindPrevious, window, cx| {
+                this.find_step(FindStep::Previous, window, cx)
+            }))
             .on_action(cx.listener(|this, _: &ToggleOutline, _, cx| {
                 this.show_outline = !this.show_outline;
                 cx.notify();
@@ -482,6 +533,7 @@ impl Render for Workspace {
             .on_action(|_: &Zoom, window, _| window.zoom_window())
             .on_action(|_: &ToggleFullScreen, window, _| window.toggle_fullscreen())
             .child(self.render_titlebar(cx))
+            .when(self.show_find, |el| el.child(self.find_bar.clone()))
             .child(
                 div()
                     .flex()
@@ -500,7 +552,9 @@ fn dirs_home() -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use gpui::{TestAppContext, WindowHandle};
+    use std::ops::Range;
+
+    use gpui::{Keystroke, TestAppContext, VisualTestContext, WindowHandle};
     use tern_core::Document;
 
     use super::*;
@@ -718,5 +772,282 @@ mod tests {
         assert!(cx.has_pending_prompt(), "asks again once answered");
         cx.simulate_prompt_answer("Don’t Save");
         assert!(matches!(third.await, CloseOutcome::Discard { .. }));
+    }
+
+    /// A window on `text` with Tern's key bindings, driven by keystrokes.
+    fn window_on(
+        text: &str,
+        cx: &mut TestAppContext,
+    ) -> (WindowHandle<Workspace>, VisualTestContext) {
+        cx.update(crate::bind_keys);
+        let text = text.to_string();
+        let handle =
+            cx.add_window(move |window, cx| Workspace::new(Document::from_text(&text), window, cx));
+        let mut cx = VisualTestContext::from_window(handle.into(), cx);
+        handle
+            .update(&mut cx, |workspace, window, cx| {
+                window.focus(&workspace.editor().focus_handle(cx))
+            })
+            .unwrap();
+        (handle, cx)
+    }
+
+    /// What the user sees: the selection, the find count, and whether the
+    /// find bar is showing.
+    fn seen(
+        handle: WindowHandle<Workspace>,
+        cx: &mut VisualTestContext,
+    ) -> (Range<usize>, Option<String>, bool) {
+        cx.run_until_parked();
+        handle
+            .read_with(cx, |workspace, cx| {
+                let editor = workspace.editor().read(cx);
+                (
+                    editor.document().selection().range(),
+                    editor.find_label(),
+                    workspace.show_find,
+                )
+            })
+            .unwrap()
+    }
+
+    fn text(handle: WindowHandle<Workspace>, cx: &mut VisualTestContext) -> String {
+        handle
+            .read_with(cx, |workspace, cx| {
+                workspace.editor().read(cx).document().text()
+            })
+            .unwrap()
+    }
+
+    fn label(text: &str) -> Option<String> {
+        Some(text.into())
+    }
+
+    #[gpui::test]
+    fn find_selects_matches_in_order_and_wraps(cx: &mut TestAppContext) {
+        let (handle, mut cx) = window_on("Tern, tern and TERN.", cx);
+        let cx = &mut cx;
+        cx.simulate_keystrokes("cmd-f");
+        cx.simulate_input("tern");
+        assert_eq!(seen(handle, cx), (0..4, label("1 of 3"), true));
+
+        cx.simulate_keystrokes("cmd-g");
+        assert_eq!(seen(handle, cx), (6..10, label("2 of 3"), true));
+        cx.simulate_keystrokes("enter");
+        assert_eq!(seen(handle, cx), (15..19, label("3 of 3"), true));
+        cx.simulate_keystrokes("enter");
+        assert_eq!(seen(handle, cx), (0..4, label("1 of 3"), true), "wraps");
+        cx.simulate_keystrokes("shift-enter");
+        assert_eq!(seen(handle, cx), (15..19, label("3 of 3"), true), "wraps");
+        cx.simulate_keystrokes("cmd-shift-g");
+        assert_eq!(seen(handle, cx), (6..10, label("2 of 3"), true));
+    }
+
+    #[gpui::test]
+    fn typing_grows_the_match_in_place_and_reports_no_matches(cx: &mut TestAppContext) {
+        let (handle, mut cx) = window_on("cat car cart", cx);
+        let cx = &mut cx;
+        cx.simulate_keystrokes("cmd-f");
+        cx.simulate_input("ca");
+        assert_eq!(seen(handle, cx), (0..2, label("1 of 3"), true));
+        cx.simulate_input("r");
+        assert_eq!(seen(handle, cx), (4..7, label("1 of 2"), true));
+        cx.simulate_input("t");
+        assert_eq!(seen(handle, cx), (8..12, label("1 of 1"), true));
+        cx.simulate_input("s");
+        assert_eq!(
+            seen(handle, cx),
+            (8..12, label("No matches"), true),
+            "the selection stays on the last match"
+        );
+        cx.simulate_keystrokes("backspace");
+        assert_eq!(seen(handle, cx), (8..12, label("1 of 1"), true));
+    }
+
+    #[gpui::test]
+    fn escape_closes_the_bar_and_typing_goes_to_the_document(cx: &mut TestAppContext) {
+        let (handle, mut cx) = window_on("one two one", cx);
+        let cx = &mut cx;
+        cx.simulate_keystrokes("cmd-f");
+        cx.simulate_input("two");
+        assert_eq!(seen(handle, cx), (4..7, label("1 of 1"), true));
+
+        cx.simulate_keystrokes("escape");
+        assert_eq!(seen(handle, cx), (4..7, None, false));
+        cx.simulate_input("2");
+        assert_eq!(text(handle, cx), "one 2 one", "replaces the found text");
+
+        cx.simulate_keystrokes("cmd-f");
+        cx.simulate_input("one");
+        assert_eq!(
+            seen(handle, cx),
+            (6..9, label("2 of 2"), true),
+            "⌘F selects the old query, so typing replaces it"
+        );
+    }
+
+    #[gpui::test]
+    fn find_next_with_the_bar_closed_reopens_it_on_the_last_query(cx: &mut TestAppContext) {
+        let (handle, mut cx) = window_on("ab ab ab", cx);
+        let cx = &mut cx;
+        cx.simulate_keystrokes("cmd-f");
+        cx.simulate_input("ab");
+        cx.simulate_keystrokes("escape");
+        assert_eq!(seen(handle, cx), (0..2, None, false));
+
+        cx.simulate_keystrokes("cmd-g");
+        assert_eq!(seen(handle, cx), (3..5, label("2 of 3"), true));
+        cx.simulate_input("x");
+        assert_eq!(
+            text(handle, cx),
+            "ab x ab",
+            "⌘G keeps the focus in the document"
+        );
+    }
+
+    #[gpui::test]
+    fn edits_while_the_bar_is_open_update_the_matches(cx: &mut TestAppContext) {
+        let (handle, mut cx) = window_on("a b a", cx);
+        let cx = &mut cx;
+        cx.simulate_keystrokes("cmd-f");
+        cx.simulate_input("a");
+        assert_eq!(seen(handle, cx), (0..1, label("1 of 2"), true));
+
+        handle
+            .update(cx, |workspace, window, cx| {
+                window.focus(&workspace.editor().focus_handle(cx))
+            })
+            .unwrap();
+        cx.simulate_keystrokes("cmd-down");
+        cx.simulate_input(" A");
+        assert_eq!(text(handle, cx), "a b a A");
+        assert_eq!(seen(handle, cx), (7..7, label("3 matches"), true));
+        cx.simulate_keystrokes("cmd-shift-g");
+        assert_eq!(seen(handle, cx), (6..7, label("3 of 3"), true));
+    }
+
+    #[gpui::test]
+    fn an_edit_before_the_search_lands_cancels_its_jump(cx: &mut TestAppContext) {
+        let (handle, mut cx) = window_on("xy and y", cx);
+        let cx = &mut cx;
+        cx.simulate_keystrokes("cmd-f");
+        // Type in the field, then edit the document before the search runs.
+        cx.dispatch_keystroke(handle.into(), Keystroke::parse("y").unwrap());
+        handle
+            .update(cx, |workspace, window, cx| {
+                window.focus(&workspace.editor().focus_handle(cx))
+            })
+            .unwrap();
+        cx.dispatch_keystroke(handle.into(), Keystroke::parse("z").unwrap());
+        assert_eq!(seen(handle, cx), (1..1, label("2 matches"), true));
+        assert_eq!(text(handle, cx), "zxy and y");
+    }
+
+    #[gpui::test]
+    fn moving_the_caret_before_the_search_lands_cancels_its_jump(cx: &mut TestAppContext) {
+        let (handle, mut cx) = window_on("ab ab ab", cx);
+        let cx = &mut cx;
+        cx.simulate_keystrokes("cmd-f");
+        cx.simulate_input("ab");
+        cx.simulate_keystrokes("escape");
+        assert_eq!(seen(handle, cx), (0..2, None, false));
+        // ⌘G from the text reopens the search, then → moves the caret
+        // before it lands.
+        cx.dispatch_keystroke(handle.into(), Keystroke::parse("cmd-g").unwrap());
+        cx.dispatch_keystroke(handle.into(), Keystroke::parse("right").unwrap());
+        assert_eq!(seen(handle, cx), (2..2, label("3 matches"), true));
+    }
+
+    #[gpui::test]
+    fn an_edit_that_keeps_the_caret_still_cancels_a_late_jump(cx: &mut TestAppContext) {
+        let (handle, mut cx) = window_on("ab ab ab", cx);
+        let cx = &mut cx;
+        cx.simulate_keystrokes("cmd-f");
+        cx.simulate_input("ab");
+        cx.simulate_keystrokes("escape left");
+        assert_eq!(seen(handle, cx), (0..0, None, false));
+        cx.dispatch_keystroke(handle.into(), Keystroke::parse("cmd-g").unwrap());
+        // Forward delete edits the text without moving the caret.
+        cx.dispatch_keystroke(handle.into(), Keystroke::parse("delete").unwrap());
+        assert_eq!(seen(handle, cx), (0..0, label("2 matches"), true));
+        assert_eq!(text(handle, cx), "b ab ab");
+    }
+
+    #[gpui::test]
+    fn focusing_the_text_before_the_search_lands_cancels_its_jump(cx: &mut TestAppContext) {
+        let (handle, mut cx) = window_on("xy and y", cx);
+        let cx = &mut cx;
+        cx.simulate_keystrokes("cmd-f");
+        cx.dispatch_keystroke(handle.into(), Keystroke::parse("y").unwrap());
+        // Back to the text, caret unmoved, as a click on it would leave it.
+        handle
+            .update(cx, |workspace, window, cx| {
+                window.focus(&workspace.editor().focus_handle(cx))
+            })
+            .unwrap();
+        assert_eq!(seen(handle, cx), (0..0, label("2 matches"), true));
+        cx.simulate_input("z");
+        assert_eq!(text(handle, cx), "zxy and y");
+    }
+
+    #[gpui::test]
+    fn a_match_inside_a_grapheme_is_not_found(cx: &mut TestAppContext) {
+        let (handle, mut cx) = window_on("cafe\u{301} au lait", cx);
+        let cx = &mut cx;
+        cx.simulate_keystrokes("cmd-f");
+        cx.simulate_input("cafe");
+        assert_eq!(seen(handle, cx), (0..0, label("No matches"), true));
+        cx.simulate_keystrokes("escape");
+        cx.simulate_input("tea ");
+        assert_eq!(text(handle, cx), "tea cafe\u{301} au lait");
+    }
+
+    fn query(handle: WindowHandle<Workspace>, cx: &mut VisualTestContext) -> String {
+        handle
+            .read_with(cx, |workspace, cx| {
+                workspace.find_bar.read(cx).query().to_string()
+            })
+            .unwrap()
+    }
+
+    #[gpui::test]
+    fn select_all_and_paste_while_composing_replaces_the_query(cx: &mut TestAppContext) {
+        use gpui::{ClipboardItem, EntityInputHandler};
+        let (handle, mut cx) = window_on("abc x", cx);
+        let cx = &mut cx;
+        cx.simulate_keystrokes("cmd-f");
+        handle
+            .update(cx, |workspace, window, cx| {
+                workspace.find_bar.update(cx, |bar, cx| {
+                    bar.replace_and_mark_text_in_range(None, "にほん", None, window, cx)
+                })
+            })
+            .unwrap();
+        // Edit › Select All, then Edit › Paste, with the input method mid-word.
+        cx.dispatch_action(crate::editor::SelectAll);
+        cx.write_to_clipboard(ClipboardItem::new_string("x".into()));
+        cx.dispatch_action(crate::editor::Paste);
+        assert_eq!(seen(handle, cx), (4..5, label("1 of 1"), true));
+        assert_eq!(query(handle, cx), "x");
+    }
+
+    #[gpui::test]
+    fn committing_composed_text_searches_for_it(cx: &mut TestAppContext) {
+        use gpui::EntityInputHandler;
+        let (handle, mut cx) = window_on("ab abc", cx);
+        let cx = &mut cx;
+        cx.simulate_keystrokes("cmd-f");
+        cx.simulate_input("ab");
+        assert_eq!(seen(handle, cx), (0..2, label("1 of 2"), true));
+        handle
+            .update(cx, |workspace, window, cx| {
+                workspace.find_bar.update(cx, |bar, cx| {
+                    bar.replace_and_mark_text_in_range(None, "c", None, window, cx);
+                    bar.unmark_text(window, cx);
+                })
+            })
+            .unwrap();
+        assert_eq!(query(handle, cx), "abc");
+        assert_eq!(seen(handle, cx), (3..6, label("1 of 1"), true));
     }
 }

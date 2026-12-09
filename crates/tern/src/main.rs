@@ -1,6 +1,7 @@
 //! Tern — a blazing-fast, native Markdown editor.
 
 mod editor;
+mod find_bar;
 mod theme;
 mod workspace;
 
@@ -32,6 +33,10 @@ actions!(
         CloseWindow,
         ToggleOutline,
         ToggleView,
+        Find,
+        FindNext,
+        FindPrevious,
+        CloseFind,
         About,
         Hide,
         HideOthers,
@@ -352,6 +357,7 @@ fn prompt_and_open(cx: &mut App) {
 
 fn bind_keys(cx: &mut App) {
     let ed = Some("Editor");
+    let field = Some("FindBar");
     cx.bind_keys([
         // App
         KeyBinding::new("cmd-q", Quit, None),
@@ -367,6 +373,18 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-m", Minimize, None),
         KeyBinding::new("ctrl-cmd-f", ToggleFullScreen, None),
         KeyBinding::new("cmd-?", OpenHelp, None),
+        KeyBinding::new("cmd-f", Find, None),
+        KeyBinding::new("cmd-g", FindNext, None),
+        KeyBinding::new("cmd-shift-g", FindPrevious, None),
+        // Find field
+        KeyBinding::new("enter", FindNext, field),
+        KeyBinding::new("shift-enter", FindPrevious, field),
+        KeyBinding::new("escape", CloseFind, field),
+        KeyBinding::new("backspace", Backspace, field),
+        KeyBinding::new("cmd-a", SelectAll, field),
+        KeyBinding::new("cmd-c", Copy, field),
+        KeyBinding::new("cmd-v", Paste, field),
+        KeyBinding::new("ctrl-cmd-space", ShowCharacterPalette, field),
         // Editing
         KeyBinding::new("backspace", Backspace, ed),
         KeyBinding::new("shift-backspace", Backspace, ed),
@@ -471,6 +489,15 @@ fn menus() -> Vec<Menu> {
                 MenuItem::action("Copy", Copy),
                 MenuItem::action("Paste", Paste),
                 MenuItem::action("Select All", SelectAll),
+                MenuItem::separator(),
+                MenuItem::submenu(Menu {
+                    name: "Find".into(),
+                    items: vec![
+                        MenuItem::action("Find…", Find),
+                        MenuItem::action("Find Next", FindNext),
+                        MenuItem::action("Find Previous", FindPrevious),
+                    ],
+                }),
             ],
         },
         Menu {
@@ -738,22 +765,32 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
 
-    /// The items of the menu titled `name`, each with the key equivalent GPUI
-    /// assigns it from the keymap. This is not what macOS draws: macOS hides
-    /// ⌘? next to Tern Help.
-    fn rendered_menu(name: &str, cx: &App) -> Vec<String> {
+    /// The items of the menu reached by `path` (a top-level title, then
+    /// submenu titles), each with the key equivalent GPUI assigns it from the
+    /// keymap. This is not what macOS draws: macOS hides ⌘? next to Tern Help.
+    fn rendered_menu(path: &[&str], cx: &App) -> Vec<String> {
         let keymap = cx.key_bindings();
         let keymap = keymap.borrow();
-        let menu = menus()
+        let mut items = menus()
             .into_iter()
-            .find(|menu| menu.name.as_ref() == name)
-            .expect(name);
-        menu.items
+            .find(|menu| menu.name.as_ref() == path[0])
+            .expect(path[0])
+            .items;
+        for name in &path[1..] {
+            items = items
+                .into_iter()
+                .find_map(|item| match item {
+                    MenuItem::Submenu(menu) if menu.name.as_ref() == *name => Some(menu.items),
+                    _ => None,
+                })
+                .expect(name);
+        }
+        items
             .iter()
             .map(|item| match item {
                 MenuItem::Separator => "---".to_string(),
                 MenuItem::SystemMenu(menu) => menu.name.to_string(),
-                MenuItem::Submenu(menu) => menu.name.to_string(),
+                MenuItem::Submenu(menu) => format!("{} ▸", menu.name),
                 MenuItem::Action { name, action, .. } => {
                     let binding = keymap.bindings_for_action(action.as_ref()).next();
                     match binding.map(|binding| binding.keystrokes()) {
@@ -770,7 +807,7 @@ mod tests {
         cx.update(bind_keys);
         cx.update(|cx| {
             assert_eq!(
-                rendered_menu("Tern", cx),
+                rendered_menu(&["Tern"], cx),
                 [
                     "About Tern",
                     "---",
@@ -784,15 +821,83 @@ mod tests {
                 ]
             );
             assert_eq!(
-                rendered_menu("Window", cx),
+                rendered_menu(&["Window"], cx),
                 ["---", "Minimize cmd-m", "Zoom"]
             );
-            assert_eq!(rendered_menu("Help", cx), ["Tern Help cmd-?"]);
+            assert_eq!(rendered_menu(&["Help"], cx), ["Tern Help cmd-?"]);
             let titles: Vec<_> = menus().iter().map(|menu| menu.name.to_string()).collect();
             assert_eq!(
                 titles,
                 ["Tern", "File", "Edit", "Format", "View", "Window", "Help"]
             );
+        });
+    }
+
+    #[gpui::test]
+    fn find_lives_in_an_edit_find_submenu_with_its_keys(cx: &mut TestAppContext) {
+        cx.update(bind_keys);
+        cx.update(|cx| {
+            assert_eq!(
+                rendered_menu(&["Edit"], cx),
+                [
+                    "Undo cmd-z",
+                    "Redo cmd-shift-z",
+                    "---",
+                    "Cut cmd-x",
+                    "Copy cmd-c",
+                    "Paste cmd-v",
+                    "Select All cmd-a",
+                    "---",
+                    "Find ▸",
+                ]
+            );
+            assert_eq!(
+                rendered_menu(&["Edit", "Find"], cx),
+                [
+                    "Find… cmd-f",
+                    "Find Next cmd-g",
+                    "Find Previous cmd-shift-g",
+                ]
+            );
+        });
+    }
+
+    /// Each chord reaches exactly one action, in one context: no second
+    /// binding duplicates it, and no binding in a narrower context shadows it.
+    #[gpui::test]
+    fn app_find_and_window_keys_each_have_one_binding(cx: &mut TestAppContext) {
+        cx.update(bind_keys);
+        cx.update(|cx| {
+            let keymap = cx.key_bindings();
+            let keymap = keymap.borrow();
+            for (chord, action, context) in [
+                ("cmd-f", "tern::Find", None),
+                ("cmd-g", "tern::FindNext", None),
+                ("cmd-shift-g", "tern::FindPrevious", None),
+                ("escape", "tern::CloseFind", Some("FindBar")),
+                ("cmd-h", "tern::Hide", None),
+                ("alt-cmd-h", "tern::HideOthers", None),
+                ("cmd-m", "tern::Minimize", None),
+                ("ctrl-cmd-f", "tern::ToggleFullScreen", None),
+                ("cmd-e", "editor::Code", Some("Editor")),
+            ] {
+                let input = [gpui::Keystroke::parse(chord).unwrap()];
+                let found: Vec<_> = keymap
+                    .all_bindings_for_input(&input)
+                    .iter()
+                    .map(|binding| {
+                        (
+                            binding.action().name().to_string(),
+                            binding.predicate().map(|p| p.to_string()),
+                        )
+                    })
+                    .collect();
+                assert_eq!(
+                    found,
+                    [(action.to_string(), context.map(str::to_string))],
+                    "{chord}"
+                );
+            }
         });
     }
 

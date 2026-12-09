@@ -29,6 +29,8 @@ There's no web view or Electron.
   toggle bold, italic, code and links. ⌘1–3 set headings.
 - **Outline sidebar.** Jump between sections, and see which section you're in
   (⌘\\ toggles it).
+- **Find.** ⌘F searches the document, ignoring case, and highlights every
+  match. ⌘G and ⇧⌘G step through them.
 - **Native feel.** Transparent titlebar, the system font, light and dark modes
   that follow the system, IME and emoji-picker support, and Mac keybindings
   (⌥ word motion, ⌘ line motion, Emacs-style ⌃A/⌃E).
@@ -66,6 +68,7 @@ The icon is generated from `assets/icon/make-icon.swift`; run
 | New / Open / Save / Save As | ⌘N / ⌘O / ⌘S / ⇧⌘S |
 | Bold / Italic / Inline code / Strikethrough | ⌘B / ⌘I / ⌘E / ⇧⌘X |
 | Insert link | ⌘K |
+| Find / Find Next / Find Previous | ⌘F / ⌘G / ⇧⌘G |
 | Heading 1 / 2 / 3 / Paragraph | ⌘1 / ⌘2 / ⌘3 / ⌘0 |
 | Indent / Outdent | Tab / ⇧Tab |
 | Toggle outline | ⌘\\ |
