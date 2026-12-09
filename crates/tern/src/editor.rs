@@ -23,7 +23,7 @@ use gpui::{
     WrappedLine, actions, div, fill, font, point, prelude::*, px, relative, size,
 };
 use tern_core::live::{DisplayLine, LineKind, LinePlan, Live, TableRow, TaskBox};
-use tern_core::markdown::{self, Span, Structure};
+use tern_core::markdown::{self, OutlineItem, Span, Structure};
 use tern_core::search::Matches;
 use tern_core::table::{Align, Inline};
 use tern_core::{Document, EditKind, Selection};
@@ -98,6 +98,7 @@ pub enum ViewMode {
 
 /// Emitted whenever content or selection changes, so chrome (outline, status
 /// bar, window title) can refresh without re-rendering on every cursor blink.
+/// The outline already matches the text when it fires.
 pub enum EditorEvent {
     Changed,
 }
@@ -151,6 +152,8 @@ pub struct Editor {
     highlights: Vec<Span>,
     structure: Structure,
     highlights_version: Option<u64>,
+    #[cfg(test)]
+    parses: usize,
 
     mode: ViewMode,
     /// Lines showing raw source in Formatted mode, from the selection. Kept
@@ -418,6 +421,8 @@ impl Editor {
             highlights: Vec::new(),
             structure: Structure::default(),
             highlights_version: None,
+            #[cfg(test)]
+            parses: 0,
             mode: ViewMode::Source,
             active_lines: 0..0,
             table_columns: HashMap::new(),
@@ -436,6 +441,7 @@ impl Editor {
             blink_epoch: 0,
             _blink_task: None,
         };
+        editor.refresh_highlights();
         editor.pause_blink(cx);
         editor
     }
@@ -658,6 +664,7 @@ impl Editor {
     }
 
     fn changed(&mut self, cx: &mut Context<Self>) {
+        self.refresh_highlights();
         self.pause_blink(cx);
         cx.emit(EditorEvent::Changed);
         cx.notify();
@@ -694,7 +701,20 @@ impl Editor {
         if self.highlights_version != Some(version) {
             (self.highlights, self.structure) = markdown::analyze(&self.document.text());
             self.highlights_version = Some(version);
+            #[cfg(test)]
+            {
+                self.parses += 1;
+            }
         }
+    }
+
+    #[cfg(test)]
+    pub fn parses(&self) -> usize {
+        self.parses
+    }
+
+    pub fn outline(&self) -> &[OutlineItem] {
+        &self.structure.headings
     }
 
     fn live(&self) -> Live<'_> {
