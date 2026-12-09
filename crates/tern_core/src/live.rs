@@ -23,8 +23,8 @@ pub struct Replace {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LineKind {
     Text,
-    /// Pure markup with nothing to show: fences of non-empty code blocks
-    /// and setext underlines.
+    /// Pure markup with nothing to show: fences of non-empty code blocks,
+    /// setext underlines and front matter fences.
     Collapsed,
     /// A thematic break, drawn as a horizontal line.
     Rule,
@@ -539,6 +539,46 @@ mod tests {
         assert_eq!(kind(4), None);
         assert_eq!(kind(5), Some(LineKind::Collapsed));
         assert_eq!(kind(7), Some(LineKind::Rule));
+    }
+
+    #[test]
+    fn front_matter_fences_collapse_and_later_rules_stay() {
+        let text = "---\ntitle: Hello\ntags: [a, b]\n---\n\nText\n\n---\n";
+        let plan = plan_of(text);
+        let kind = |ix| plan.line(ix, &NONE_ACTIVE).map(|l| l.kind);
+        assert_eq!(kind(0), Some(LineKind::Collapsed));
+        assert_eq!(kind(1), None);
+        assert_eq!(kind(2), None);
+        assert_eq!(kind(3), Some(LineKind::Collapsed));
+        assert_eq!(kind(7), Some(LineKind::Rule));
+        assert_eq!(plan.active_lines(1..=1), 0..4);
+    }
+
+    #[test]
+    fn front_matter_after_a_byte_order_mark_collapses() {
+        let plan = plan_of("\u{feff}---\ntitle: Hello\n---\n\nText\n");
+        let kind = |ix| plan.line(ix, &NONE_ACTIVE).map(|l| l.kind);
+        assert_eq!(kind(0), Some(LineKind::Collapsed));
+        assert_eq!(kind(1), None);
+        assert_eq!(kind(2), Some(LineKind::Collapsed));
+    }
+
+    #[test]
+    fn front_matter_only_document() {
+        let plan = plan_of("---\ntitle: Hello\n---");
+        let kind = |ix| plan.line(ix, &NONE_ACTIVE).map(|l| l.kind);
+        assert_eq!(kind(0), Some(LineKind::Collapsed));
+        assert_eq!(kind(1), None);
+        assert_eq!(kind(2), Some(LineKind::Collapsed));
+    }
+
+    #[test]
+    fn front_matter_with_crlf_endings_collapses() {
+        let plan = plan_of("---\r\ntitle: Hello\r\n---\r\n\r\nText\r\n");
+        let kind = |ix| plan.line(ix, &NONE_ACTIVE).map(|l| l.kind);
+        assert_eq!(kind(0), Some(LineKind::Collapsed));
+        assert_eq!(kind(1), None);
+        assert_eq!(kind(2), Some(LineKind::Collapsed));
     }
 
     #[test]

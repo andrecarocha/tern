@@ -5609,6 +5609,7 @@ dependencies = [
  "gpui",
  "log",
  "tern_core",
+ "unicode-segmentation",
  "url",
 ]
 
