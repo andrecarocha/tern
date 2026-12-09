@@ -1,6 +1,7 @@
 //! Tern — a blazing-fast, native Markdown editor.
 
 mod editor;
+mod find_bar;
 mod theme;
 mod workspace;
 
@@ -12,9 +13,9 @@ use std::rc::Rc;
 use futures::StreamExt;
 use futures::channel::mpsc;
 use gpui::{
-    App, Application, AsyncApp, Bounds, Focusable, KeyBinding, Menu, MenuItem, PathPromptOptions,
-    PromptLevel, SystemMenuType, TitlebarOptions, WindowBounds, WindowHandle, WindowId,
-    WindowOptions, actions, point, prelude::*, px, size,
+    AnyWindowHandle, App, Application, AsyncApp, Bounds, Focusable, KeyBinding, Menu, MenuItem,
+    PathPromptOptions, PromptButton, PromptLevel, SystemMenuType, TitlebarOptions, WindowBounds,
+    WindowHandle, WindowId, WindowOptions, actions, point, prelude::*, px, size,
 };
 use tern_core::Document;
 
@@ -31,9 +32,23 @@ actions!(
         SaveAs,
         CloseWindow,
         ToggleOutline,
-        ToggleView
+        ToggleView,
+        Find,
+        FindNext,
+        FindPrevious,
+        CloseFind,
+        About,
+        Hide,
+        HideOthers,
+        ShowAll,
+        Minimize,
+        Zoom,
+        ToggleFullScreen,
+        OpenHelp
     ]
 );
+
+const HELP_URL: &str = concat!(env!("CARGO_PKG_REPOSITORY"), "#readme");
 
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
@@ -55,11 +70,7 @@ fn main() {
     app.run(move |cx: &mut App| {
         bind_keys(cx);
         set_menus(cx);
-
-        let quitting = Rc::new(Cell::new(false));
-        cx.on_action(move |_: &Quit, cx| quit(quitting.clone(), cx));
-        cx.on_action(|_: &NewWindow, cx| open_untitled(cx));
-        cx.on_action(|_: &Open, cx| prompt_and_open(cx));
+        register_app_actions(cx);
 
         // AppKit sends the launch documents before applicationDidFinishLaunching,
         // which is what invokes this closure, so they are already queued.
@@ -81,6 +92,24 @@ fn main() {
 
         cx.activate(true);
     });
+}
+
+fn register_app_actions(cx: &mut App) {
+    let quitting = Rc::new(Cell::new(false));
+    cx.on_action(move |_: &Quit, cx| quit(quitting.clone(), cx));
+    cx.on_action(|_: &NewWindow, cx| open_untitled(cx));
+    cx.on_action(|_: &Open, cx| prompt_and_open(cx));
+    // A menu action runs inside an update of the active window, and the
+    // prompt needs to update that same window, so it waits for the next turn.
+    let about_window = Rc::new(Cell::new(None));
+    cx.on_action(move |_: &About, cx| {
+        let about_window = about_window.clone();
+        cx.defer(move |cx| show_about(about_window, cx));
+    });
+    cx.on_action(|_: &Hide, cx| cx.hide());
+    cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
+    cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
+    cx.on_action(|_: &OpenHelp, cx| cx.open_url(HELP_URL));
 }
 
 /// Local paths for the `file://` URLs among `urls`, percent-decoded.
@@ -173,8 +202,58 @@ fn open_untitled(cx: &mut App) {
     }
 }
 
-/// Open each path, then show one alert for those that failed. The alert needs
-/// a window, so an untitled one opens if none exists.
+/// A window to show an app-level prompt on: the active Tern window, else any
+/// other Tern window, opening an untitled window if none exists.
+fn host_window(cx: &mut App) -> Option<WindowHandle<Workspace>> {
+    if workspaces(cx).next().is_none() {
+        open_untitled(cx);
+    }
+    cx.active_window()
+        .and_then(|window| window.downcast::<Workspace>())
+        .or_else(|| workspaces(cx).last())
+}
+
+/// `about_window` names the window whose sheet shows About. AppKit keeps a
+/// sheet's answer pending forever if its window closes, so a window that is
+/// gone no longer counts.
+fn show_about(about_window: Rc<Cell<Option<AnyWindowHandle>>>, cx: &mut App) {
+    if let Some(shown) = about_window.get()
+        && cx.windows().contains(&shown)
+    {
+        shown
+            .update(cx, |_, window, _| window.activate_window())
+            .ok();
+        return;
+    }
+    let Some(host) = host_window(cx) else {
+        return;
+    };
+    let detail = format!(
+        "Version {}\nA native Markdown editor for macOS.\nLicensed under MIT or Apache 2.0.",
+        env!("CARGO_PKG_VERSION")
+    );
+    host.update(cx, |_, window, cx| {
+        let answer = window.prompt(
+            PromptLevel::Info,
+            "Tern",
+            Some(&detail),
+            &[PromptButton::ok("OK")],
+            cx,
+        );
+        let shown = window.window_handle();
+        about_window.set(Some(shown));
+        cx.spawn(async move |_, _| {
+            answer.await.ok();
+            if about_window.get() == Some(shown) {
+                about_window.set(None);
+            }
+        })
+        .detach();
+    })
+    .ok();
+}
+
+/// Open each path, then show one alert for those that failed.
 fn open_paths(paths: impl IntoIterator<Item = PathBuf>, cx: &mut App) {
     let failures: Vec<(PathBuf, anyhow::Error)> = paths
         .into_iter()
@@ -204,19 +283,18 @@ fn open_paths(paths: impl IntoIterator<Item = PathBuf>, cx: &mut App) {
                 .join("\n"),
         ),
     };
-    if workspaces(cx).next().is_none() {
-        open_untitled(cx);
-    }
-    let host = cx
-        .active_window()
-        .and_then(|window| window.downcast::<Workspace>())
-        .or_else(|| workspaces(cx).last());
-    let Some(host) = host else {
+    let Some(host) = host_window(cx) else {
         eprintln!("tern: {message} {detail}");
         return;
     };
     host.update(cx, |_, window, cx| {
-        let answer = window.prompt(PromptLevel::Critical, &message, Some(&detail), &["OK"], cx);
+        let answer = window.prompt(
+            PromptLevel::Critical,
+            &message,
+            Some(&detail),
+            &[PromptButton::ok("OK")],
+            cx,
+        );
         cx.spawn(async move |_, _| answer.await.ok()).detach();
     })
     .ok();
@@ -279,6 +357,7 @@ fn prompt_and_open(cx: &mut App) {
 
 fn bind_keys(cx: &mut App) {
     let ed = Some("Editor");
+    let field = Some("FindBar");
     cx.bind_keys([
         // App
         KeyBinding::new("cmd-q", Quit, None),
@@ -289,6 +368,23 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-w", CloseWindow, None),
         KeyBinding::new("cmd-\\", ToggleOutline, None),
         KeyBinding::new("cmd-/", ToggleView, None),
+        KeyBinding::new("cmd-h", Hide, None),
+        KeyBinding::new("alt-cmd-h", HideOthers, None),
+        KeyBinding::new("cmd-m", Minimize, None),
+        KeyBinding::new("ctrl-cmd-f", ToggleFullScreen, None),
+        KeyBinding::new("cmd-?", OpenHelp, None),
+        KeyBinding::new("cmd-f", Find, None),
+        KeyBinding::new("cmd-g", FindNext, None),
+        KeyBinding::new("cmd-shift-g", FindPrevious, None),
+        // Find field
+        KeyBinding::new("enter", FindNext, field),
+        KeyBinding::new("shift-enter", FindPrevious, field),
+        KeyBinding::new("escape", CloseFind, field),
+        KeyBinding::new("backspace", Backspace, field),
+        KeyBinding::new("cmd-a", SelectAll, field),
+        KeyBinding::new("cmd-c", Copy, field),
+        KeyBinding::new("cmd-v", Paste, field),
+        KeyBinding::new("ctrl-cmd-space", ShowCharacterPalette, field),
         // Editing
         KeyBinding::new("backspace", Backspace, ed),
         KeyBinding::new("shift-backspace", Backspace, ed),
@@ -350,11 +446,23 @@ fn bind_keys(cx: &mut App) {
 }
 
 fn set_menus(cx: &mut App) {
-    cx.set_menus(vec![
+    cx.set_menus(menus());
+}
+
+/// AppKit adds Edit › Emoji & Symbols and View › Enter Full Screen on its own,
+/// so those items are left out here to avoid duplicates.
+fn menus() -> Vec<Menu> {
+    vec![
         Menu {
             name: "Tern".into(),
             items: vec![
+                MenuItem::action("About Tern", About),
+                MenuItem::separator(),
                 MenuItem::os_submenu("Services", SystemMenuType::Services),
+                MenuItem::separator(),
+                MenuItem::action("Hide Tern", Hide),
+                MenuItem::action("Hide Others", HideOthers),
+                MenuItem::action("Show All", ShowAll),
                 MenuItem::separator(),
                 MenuItem::action("Quit Tern", Quit),
             ],
@@ -381,6 +489,15 @@ fn set_menus(cx: &mut App) {
                 MenuItem::action("Copy", Copy),
                 MenuItem::action("Paste", Paste),
                 MenuItem::action("Select All", SelectAll),
+                MenuItem::separator(),
+                MenuItem::submenu(Menu {
+                    name: "Find".into(),
+                    items: vec![
+                        MenuItem::action("Find…", Find),
+                        MenuItem::action("Find Next", FindNext),
+                        MenuItem::action("Find Previous", FindPrevious),
+                    ],
+                }),
             ],
         },
         Menu {
@@ -405,7 +522,21 @@ fn set_menus(cx: &mut App) {
                 MenuItem::action("Toggle Outline", ToggleOutline),
             ],
         },
-    ]);
+        // GPUI makes the menu titled exactly "Window" the app's windows menu,
+        // which is where AppKit lists the open windows.
+        Menu {
+            name: "Window".into(),
+            items: vec![
+                MenuItem::separator(),
+                MenuItem::action("Minimize", Minimize),
+                MenuItem::action("Zoom", Zoom),
+            ],
+        },
+        Menu {
+            name: "Help".into(),
+            items: vec![MenuItem::action("Tern Help", OpenHelp)],
+        },
+    ]
 }
 
 #[cfg(test)]
@@ -546,7 +677,7 @@ mod tests {
         answer("a.md", "Save", cx);
         let (message, _) = cx.pending_prompt().expect("a save-failed alert");
         assert_eq!(message, "The document could not be saved.");
-        cx.simulate_prompt_answer("Ok");
+        cx.simulate_prompt_answer("OK");
         cx.run_until_parked();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(!quit.get(), "quit ran although the save failed");
@@ -556,6 +687,30 @@ mod tests {
             .update(cx, |w, _, cx| w.editor().read(cx).document().is_dirty())
             .unwrap();
         assert!(dirty, "the unsaved edit is still there");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[gpui::test]
+    async fn quit_stops_when_overwriting_an_outside_change_is_cancelled(cx: &mut TestAppContext) {
+        let (dir, files) = scratch("quit-changed-on-disk", &["a.md"]);
+        let a = open(&files[0], cx);
+        std::fs::write(&files[0], "from another app").unwrap();
+        type_text(a, "x", cx);
+        let (task, quit) = start_quit(cx);
+
+        answer("a.md", "Save", cx);
+        answer(
+            "“a.md” has been changed by another application.",
+            "Cancel",
+            cx,
+        );
+        assert!(!quit.get(), "quit ran although the save was cancelled");
+        assert!(!cx.has_pending_prompt());
+        assert!(!task.await);
+        assert_eq!(
+            std::fs::read_to_string(&files[0]).unwrap(),
+            "from another app"
+        );
         std::fs::remove_dir_all(dir).ok();
     }
 
@@ -592,7 +747,7 @@ mod tests {
         let (message, detail) = cx.pending_prompt().expect("an alert");
         assert_eq!(message, "“latin1.md” couldn’t be opened.");
         assert!(detail.contains("UTF-8"), "{detail}");
-        cx.simulate_prompt_answer("Ok");
+        cx.simulate_prompt_answer("OK");
         std::fs::remove_dir_all(dir).ok();
     }
 
@@ -606,8 +761,288 @@ mod tests {
         assert_eq!(cx.update(|cx| workspaces(cx).count()), 1);
         let (message, _) = cx.pending_prompt().expect("an alert");
         assert_eq!(message, "“new.md” couldn’t be opened.");
-        cx.simulate_prompt_answer("Ok");
+        cx.simulate_prompt_answer("OK");
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// The items of the menu reached by `path` (a top-level title, then
+    /// submenu titles), each with the key equivalent GPUI assigns it from the
+    /// keymap. This is not what macOS draws: macOS hides ⌘? next to Tern Help.
+    fn rendered_menu(path: &[&str], cx: &App) -> Vec<String> {
+        let keymap = cx.key_bindings();
+        let keymap = keymap.borrow();
+        let mut items = menus()
+            .into_iter()
+            .find(|menu| menu.name.as_ref() == path[0])
+            .expect(path[0])
+            .items;
+        for name in &path[1..] {
+            items = items
+                .into_iter()
+                .find_map(|item| match item {
+                    MenuItem::Submenu(menu) if menu.name.as_ref() == *name => Some(menu.items),
+                    _ => None,
+                })
+                .expect(name);
+        }
+        items
+            .iter()
+            .map(|item| match item {
+                MenuItem::Separator => "---".to_string(),
+                MenuItem::SystemMenu(menu) => menu.name.to_string(),
+                MenuItem::Submenu(menu) => format!("{} ▸", menu.name),
+                MenuItem::Action { name, action, .. } => {
+                    let binding = keymap.bindings_for_action(action.as_ref()).next();
+                    match binding.map(|binding| binding.keystrokes()) {
+                        Some([keystroke]) => format!("{name} {}", keystroke.unparse()),
+                        _ => name.to_string(),
+                    }
+                }
+            })
+            .collect()
+    }
+
+    #[gpui::test]
+    fn menu_bar_has_standard_app_window_and_help_menus(cx: &mut TestAppContext) {
+        cx.update(bind_keys);
+        cx.update(|cx| {
+            assert_eq!(
+                rendered_menu(&["Tern"], cx),
+                [
+                    "About Tern",
+                    "---",
+                    "Services",
+                    "---",
+                    "Hide Tern cmd-h",
+                    "Hide Others alt-cmd-h",
+                    "Show All",
+                    "---",
+                    "Quit Tern cmd-q",
+                ]
+            );
+            assert_eq!(
+                rendered_menu(&["Window"], cx),
+                ["---", "Minimize cmd-m", "Zoom"]
+            );
+            assert_eq!(rendered_menu(&["Help"], cx), ["Tern Help cmd-?"]);
+            let titles: Vec<_> = menus().iter().map(|menu| menu.name.to_string()).collect();
+            assert_eq!(
+                titles,
+                ["Tern", "File", "Edit", "Format", "View", "Window", "Help"]
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn find_lives_in_an_edit_find_submenu_with_its_keys(cx: &mut TestAppContext) {
+        cx.update(bind_keys);
+        cx.update(|cx| {
+            assert_eq!(
+                rendered_menu(&["Edit"], cx),
+                [
+                    "Undo cmd-z",
+                    "Redo cmd-shift-z",
+                    "---",
+                    "Cut cmd-x",
+                    "Copy cmd-c",
+                    "Paste cmd-v",
+                    "Select All cmd-a",
+                    "---",
+                    "Find ▸",
+                ]
+            );
+            assert_eq!(
+                rendered_menu(&["Edit", "Find"], cx),
+                [
+                    "Find… cmd-f",
+                    "Find Next cmd-g",
+                    "Find Previous cmd-shift-g",
+                ]
+            );
+        });
+    }
+
+    /// Each chord reaches exactly one action, in one context: no second
+    /// binding duplicates it, and no binding in a narrower context shadows it.
+    #[gpui::test]
+    fn app_find_and_window_keys_each_have_one_binding(cx: &mut TestAppContext) {
+        cx.update(bind_keys);
+        cx.update(|cx| {
+            let keymap = cx.key_bindings();
+            let keymap = keymap.borrow();
+            for (chord, action, context) in [
+                ("cmd-f", "tern::Find", None),
+                ("cmd-g", "tern::FindNext", None),
+                ("cmd-shift-g", "tern::FindPrevious", None),
+                ("escape", "tern::CloseFind", Some("FindBar")),
+                ("cmd-h", "tern::Hide", None),
+                ("alt-cmd-h", "tern::HideOthers", None),
+                ("cmd-m", "tern::Minimize", None),
+                ("ctrl-cmd-f", "tern::ToggleFullScreen", None),
+                ("cmd-e", "editor::Code", Some("Editor")),
+            ] {
+                let input = [gpui::Keystroke::parse(chord).unwrap()];
+                let found: Vec<_> = keymap
+                    .all_bindings_for_input(&input)
+                    .iter()
+                    .map(|binding| {
+                        (
+                            binding.action().name().to_string(),
+                            binding.predicate().map(|p| p.to_string()),
+                        )
+                    })
+                    .collect();
+                assert_eq!(
+                    found,
+                    [(action.to_string(), context.map(str::to_string))],
+                    "{chord}"
+                );
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn ctrl_cmd_f_toggles_full_screen(cx: &mut TestAppContext) {
+        let (dir, files) = scratch("fullscreen", &["a.md"]);
+        cx.update(bind_keys);
+        let a = open(&files[0], cx);
+        let is_fullscreen =
+            |cx: &mut TestAppContext| a.update(cx, |_, window, _| window.is_fullscreen()).unwrap();
+
+        cx.simulate_keystrokes(a.into(), "ctrl-cmd-f");
+        assert!(is_fullscreen(cx), "enters full screen");
+        cx.simulate_keystrokes(a.into(), "ctrl-cmd-f");
+        assert!(!is_fullscreen(cx), "exits full screen");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[gpui::test]
+    fn help_opens_the_readme(cx: &mut TestAppContext) {
+        cx.update(register_app_actions);
+        cx.update(|cx| cx.dispatch_action(&OpenHelp));
+        assert_eq!(
+            cx.opened_url().as_deref(),
+            Some("https://github.com/andrecarocha/tern#readme")
+        );
+    }
+
+    #[gpui::test]
+    fn cmd_question_mark_opens_help(cx: &mut TestAppContext) {
+        let (dir, files) = scratch("help-key", &["a.md"]);
+        cx.update(|cx| {
+            bind_keys(cx);
+            register_app_actions(cx);
+        });
+        let a = open(&files[0], cx);
+        cx.simulate_keystrokes(a.into(), "cmd-?");
+        assert_eq!(
+            cx.opened_url().as_deref(),
+            Some("https://github.com/andrecarocha/tern#readme")
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    fn assert_about_prompt(cx: &mut TestAppContext) {
+        let (message, detail) = cx.pending_prompt().expect("an About prompt");
+        assert_eq!(message, "Tern");
+        let version = format!("Version {}", env!("CARGO_PKG_VERSION"));
+        assert!(detail.contains(&version), "{detail}");
+        cx.simulate_prompt_answer("OK");
+        cx.run_until_parked();
+        assert!(!cx.has_pending_prompt());
+    }
+
+    #[gpui::test]
+    fn about_shows_the_version_on_the_open_window(cx: &mut TestAppContext) {
+        let (dir, files) = scratch("about", &["a.md"]);
+        cx.update(register_app_actions);
+        let a = open(&files[0], cx);
+        cx.dispatch_action(a.into(), About);
+        cx.run_until_parked();
+
+        assert_about_prompt(cx);
+        assert_eq!(cx.update(|cx| workspaces(cx).count()), 1);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[gpui::test]
+    fn about_while_about_is_showing_adds_no_second_sheet(cx: &mut TestAppContext) {
+        let (dir, files) = scratch("about-twice", &["a.md"]);
+        cx.update(register_app_actions);
+        let a = open(&files[0], cx);
+        cx.dispatch_action(a.into(), About);
+        cx.dispatch_action(a.into(), About);
+        cx.run_until_parked();
+        assert_about_prompt(cx);
+
+        cx.dispatch_action(a.into(), About);
+        cx.run_until_parked();
+        assert_about_prompt(cx);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[gpui::test]
+    fn about_works_again_after_the_window_showing_it_closed(cx: &mut TestAppContext) {
+        let (dir, files) = scratch("about-closed", &["a.md"]);
+        cx.update(register_app_actions);
+        let a = open(&files[0], cx);
+        cx.dispatch_action(a.into(), About);
+        cx.run_until_parked();
+        a.update(cx, |_, window, _| window.remove_window()).unwrap();
+        cx.run_until_parked();
+        assert_eq!(cx.update(|cx| workspaces(cx).count()), 0);
+
+        cx.update(|cx| cx.dispatch_action(&About));
+        cx.run_until_parked();
+        assert_eq!(
+            cx.update(|cx| workspaces(cx).count()),
+            1,
+            "About opens a window to show itself"
+        );
+        cx.simulate_prompt_answer("OK");
+        assert_about_prompt(cx);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[gpui::test]
+    fn about_brings_forward_the_window_already_showing_it(cx: &mut TestAppContext) {
+        let (dir, files) = scratch("about-behind", &["a.md", "b.md"]);
+        cx.update(register_app_actions);
+        let a = open(&files[0], cx);
+        let b = open(&files[1], cx);
+        let is_active = |handle: WindowHandle<Workspace>, cx: &mut TestAppContext| {
+            handle
+                .update(cx, |_, window, _| window.is_window_active())
+                .unwrap()
+        };
+        a.update(cx, |_, window, _| window.activate_window())
+            .unwrap();
+        cx.run_until_parked();
+        cx.dispatch_action(a.into(), About);
+        cx.run_until_parked();
+        b.update(cx, |_, window, _| window.activate_window())
+            .unwrap();
+        cx.run_until_parked();
+        assert!(is_active(b, cx));
+
+        cx.dispatch_action(b.into(), About);
+        cx.run_until_parked();
+        assert!(
+            is_active(a, cx),
+            "the window with the About sheet comes forward"
+        );
+        assert_about_prompt(cx);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[gpui::test]
+    fn about_with_no_window_opens_one_to_show_it(cx: &mut TestAppContext) {
+        cx.update(register_app_actions);
+        cx.update(|cx| cx.dispatch_action(&About));
+        cx.run_until_parked();
+
+        assert_eq!(cx.update(|cx| workspaces(cx).count()), 1);
+        assert_about_prompt(cx);
     }
 
     fn paths(urls: &[&str]) -> Vec<PathBuf> {
