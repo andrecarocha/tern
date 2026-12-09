@@ -15,6 +15,11 @@
 //! box (replacing the bullet before it), the ordered item number as written,
 //! footnote labels, and an ATX heading's closing hashes, which stay visible.
 //!
+//! Front matter is the leading block pulldown reads as YAML metadata with
+//! that option on; its body lines show as written, and the rest of the
+//! document is parsed on its own, without the option, since a later `---`
+//! block is not front matter.
+//!
 //! Known, accepted divergences are skipped (see `accepted`).
 //!
 //! `TERN_ORACLE_DOCS=200000 cargo test -p tern_core --release --test
@@ -56,7 +61,28 @@ fn oracle(text: &str) -> (Vec<String>, Vec<bool>) {
     let mut ordered: Vec<bool> = Vec::new();
     let mut heading: Option<Range<usize>> = None;
     let mut bullet: Option<usize> = None;
-    for (event, range) in Parser::new_ext(text, options()).into_offset_iter() {
+    let mut events = Vec::new();
+    let yaml = options() | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS;
+    let mut leading = Parser::new_ext(text, yaml).into_offset_iter().peekable();
+    if leading
+        .peek()
+        .is_some_and(|(e, r)| matches!(e, Event::Start(Tag::MetadataBlock(_))) && r.start == 0)
+    {
+        for (event, range) in leading.by_ref() {
+            let done = matches!(event, Event::End(TagEnd::MetadataBlock(_)));
+            events.push((event, range));
+            if done {
+                break;
+            }
+        }
+    }
+    let body = events.last().map_or(0, |(_, r)| r.end);
+    events.extend(
+        Parser::new_ext(&text[body..], options())
+            .into_offset_iter()
+            .map(|(e, r)| (e, r.start + body..r.end + body)),
+    );
+    for (event, range) in events {
         match event {
             Event::Start(Tag::Table(_)) => tables += 1,
             Event::End(TagEnd::Table) => tables -= 1,
@@ -369,6 +395,24 @@ fn fragment_doc(rng: &mut Rng) -> String {
     text
 }
 
+const LINES: &[&str] = &[
+    "---", "--- ", "----", "...", " ---", "title: x", "", " ", "# h", "Setext", "===", "- a",
+    "```", "> q",
+];
+
+/// Whole lines, so `---` blocks land at the start and in the middle.
+fn line_doc(rng: &mut Rng) -> String {
+    let n = 1 + rng.below(8);
+    let ending = if rng.below(4) == 0 { "\r\n" } else { "\n" };
+    let mut text: String = (0..n)
+        .map(|_| format!("{}{ending}", LINES[rng.below(LINES.len())]))
+        .collect();
+    if rng.below(7) == 0 {
+        text.truncate(text.len() - ending.len());
+    }
+    text
+}
+
 fn char_doc(rng: &mut Rng) -> String {
     let n = 1 + rng.below(24);
     (0..n).map(|_| CHARS[rng.below(CHARS.len())]).collect()
@@ -384,10 +428,10 @@ fn formatted_view_shows_what_pulldown_says() {
     let (mut failures, mut skipped) = (0, 0);
     let mut examples = std::collections::BTreeSet::new();
     for i in 0..docs {
-        let text = if i % 2 == 0 {
-            fragment_doc(&mut rng)
-        } else {
-            char_doc(&mut rng)
+        let text = match i % 3 {
+            0 => fragment_doc(&mut rng),
+            1 => char_doc(&mut rng),
+            _ => line_doc(&mut rng),
         };
         if accepted(&text) {
             skipped += 1;
