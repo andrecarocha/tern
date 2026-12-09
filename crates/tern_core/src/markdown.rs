@@ -1,10 +1,10 @@
 //! Markdown analysis: syntax highlighting spans, document outline, stats.
 //!
-//! Highlighting runs pulldown-cmark over the whole document and flattens the
-//! nested element ranges into a contiguous list of styled runs. pulldown-cmark
-//! parses hundreds of MB/s, so a full re-parse per edit is well under a
-//! millisecond for typical notes. Incremental (block-level) re-highlighting is
-//! on the roadmap for very large files.
+//! Highlighting runs pulldown-cmark over the document after any leading front
+//! matter and flattens the nested element ranges into a contiguous list of
+//! styled runs. pulldown-cmark parses hundreds of MB/s, so a full re-parse
+//! per edit is well under a millisecond for typical notes. Incremental
+//! (block-level) re-highlighting is on the roadmap for very large files.
 
 use std::borrow::Cow;
 use std::ops::Range;
@@ -32,6 +32,8 @@ pub struct Style {
     /// List bullets, numbers, and task boxes, drawn with the accent color.
     pub list_marker: bool,
     pub html: bool,
+    /// The body of a front matter block.
+    pub meta: bool,
 }
 
 impl Style {
@@ -48,6 +50,7 @@ impl Style {
         self.syntax |= other.syntax;
         self.list_marker |= other.list_marker;
         self.html |= other.html;
+        self.meta |= other.meta;
     }
 }
 
@@ -66,6 +69,54 @@ fn options() -> Options {
         | Options::ENABLE_FOOTNOTES
 }
 
+/// The YAML front matter block at the start of `text`, from its opening
+/// `---` to the end of its closing `---` or `...` line, before the line
+/// break. Follows pulldown-cmark's metadata block rules, but only at byte 0
+/// or right after a byte order mark, which the range then includes: its own
+/// option also takes `---` blocks later in a document, which would turn a
+/// rule followed by a setext heading into metadata.
+pub fn front_matter(text: &str) -> Option<Range<usize>> {
+    let bytes = text.as_bytes();
+    let run = |at: usize, c: u8| bytes[at..].iter().take_while(|&&b| b == c).count();
+    let next_line = |at: usize| {
+        bytes[at..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(bytes.len(), |i| at + i + 1)
+    };
+    let eol = |at: usize| matches!(bytes.get(at), None | Some(b'\n' | b'\r'));
+    let closing = |at: usize| {
+        if run(at, b'-') != 3 && run(at, b'.') != 3 {
+            return None;
+        }
+        let end = at + 3 + run(at + 3, b' ');
+        eol(end).then_some(end)
+    };
+    let open = if text.starts_with('\u{feff}') { 3 } else { 0 };
+    if run(open, b'-') != 3
+        || !bytes[open + 3..next_line(open + 3)]
+            .iter()
+            .all(u8::is_ascii_whitespace)
+    {
+        return None;
+    }
+    let mut at = next_line(open + 3);
+    let blank = bytes[at..]
+        .iter()
+        .take_while(|&&b| matches!(b, b' ' | b'\t' | 0x0b | 0x0c))
+        .count();
+    if at >= bytes.len() || closing(at).is_some() || eol(at + blank) {
+        return None;
+    }
+    while at < bytes.len() {
+        if let Some(end) = closing(at) {
+            return Some(0..end);
+        }
+        at = next_line(at);
+    }
+    None
+}
+
 /// Block structure the Formatted view needs beyond the spans, collected from
 /// the same parse.
 #[derive(Clone, Debug, Default)]
@@ -75,7 +126,8 @@ pub struct Structure {
     /// Start offsets of thematic breaks at any depth, sorted.
     pub rules: Vec<usize>,
     /// Offsets inside lines that are pure markup with nothing to show:
-    /// setext underlines and the fences of code blocks that have a body.
+    /// setext underlines, the fences of code blocks that have a body,
+    /// and front matter fences.
     /// Sorted.
     pub collapsed: Vec<usize>,
     pub tables: Vec<Table>,
@@ -123,12 +175,38 @@ pub fn analyze(text: &str) -> (Vec<Span>, Structure) {
         }
     };
     let bytes = text.as_bytes();
-    let events = Parser::new_ext(text, options()).into_offset_iter();
+    let front = front_matter(text);
+    let body = front.as_ref().map_or(0, |f| f.end);
+    if let Some(front) = &front {
+        let open_end = text.find('\n').map_or(front.end, |i| i + 1);
+        let close = text[..front.end].rfind('\n').map_or(front.end, |i| i + 1);
+        push(
+            front.clone(),
+            Style {
+                code_block: true,
+                ..Default::default()
+            },
+        );
+        push(
+            open_end..close,
+            Style {
+                meta: true,
+                ..Default::default()
+            },
+        );
+        push(0..open_end, syntax());
+        push(close..front.end, syntax());
+        structure.blocks.push(front.clone());
+        structure.collapsed.extend([0, close]);
+        covered.push(front.clone());
+    }
+    let events = Parser::new_ext(&text[body..], options()).into_offset_iter();
     // A document without a defined label has no definitions, not even
     // duplicate ones, so it needs no `covered`.
     let defs = events.reference_definitions().iter().next().is_some();
 
     for (event, range) in events {
+        let range = range.start + body..range.end + body;
         match &event {
             Event::End(TagEnd::Link | TagEnd::Image) => {}
             _ => {
@@ -200,6 +278,11 @@ pub fn analyze(text: &str) -> (Vec<Span>, Structure) {
             Event::Text(t) | Event::Code(t) => {
                 if let Some(heading) = &mut heading {
                     heading.title.push_str(t);
+                }
+            }
+            Event::SoftBreak | Event::HardBreak => {
+                if let Some(heading) = &mut heading {
+                    heading.title.push(' ');
                 }
             }
             Event::End(TagEnd::Heading(_)) => structure.headings.extend(heading.take()),
@@ -809,8 +892,9 @@ impl Stats {
 
 pub fn stats(text: &str) -> Stats {
     use unicode_segmentation::UnicodeSegmentation;
+    let body = front_matter(text).map_or(0, |f| f.end);
     Stats {
-        words: text.unicode_words().count(),
+        words: text[body..].unicode_words().count(),
     }
 }
 
@@ -1127,6 +1211,89 @@ mod tests {
         assert_eq!(items[1].level, 2);
         assert_eq!(items[2].title, "Setext");
         assert_eq!(&text[items[1].offset..items[1].offset + 2], "##");
+    }
+
+    const FRONT: &str = "---\ntitle: Hello\ntags: [a, b]\n---\n\n# Real heading\n\nBody text.\n";
+
+    #[test]
+    fn front_matter_is_not_a_heading() {
+        let titles: Vec<_> = outline(FRONT).into_iter().map(|i| i.title).collect();
+        assert_eq!(titles, ["Real heading"]);
+        assert_eq!(style_at(&highlight(FRONT), 5).heading, 0);
+        assert!(analyze(FRONT).1.rules.is_empty());
+    }
+
+    #[test]
+    fn front_matter_is_one_quiet_block() {
+        let (spans, structure) = analyze(FRONT);
+        let fence = style_at(&spans, 0);
+        assert!(fence.syntax && fence.code_block);
+        let body = style_at(&spans, 4);
+        assert!(body.meta && body.code_block && !body.syntax);
+        assert!(!style_at(&spans, 37).meta);
+        assert_eq!(structure.blocks[0], 0..33);
+    }
+
+    #[test]
+    fn front_matter_stays_meta_beside_a_reference_definition() {
+        let text = "---\ntitle: Hello\n---\n\nSee [docs][d].\n\n[d]: https://x.y\n";
+        let spans = highlight(text);
+        let yaml = style_at(&spans, 4);
+        assert!(yaml.meta && !yaml.syntax);
+        assert!(style_at(&spans, 38).syntax);
+    }
+
+    #[test]
+    fn front_matter_is_not_counted_as_words() {
+        assert_eq!(stats(FRONT).words, 4);
+        assert_eq!(stats("---\ntitle: Hello\n---").words, 0);
+    }
+
+    #[test]
+    fn front_matter_with_crlf_endings() {
+        let text = FRONT.replace('\n', "\r\n");
+        let items = outline(&text);
+        assert_eq!(items.len(), 1);
+        assert_eq!(&text[items[0].offset..items[0].offset + 6], "# Real");
+        assert_eq!(stats(&text).words, 4);
+    }
+
+    #[test]
+    fn dashes_after_the_first_byte_are_not_front_matter() {
+        let text = "intro\n\n---\ntitle: x\n---\n";
+        assert_eq!(analyze(text).1.rules, [7]);
+        assert_eq!(outline(text)[0].title, "title: x");
+        let indented = " ---\ntitle: x\n---\n";
+        assert_eq!(analyze(indented).1.rules, [1]);
+    }
+
+    #[test]
+    fn unterminated_front_matter_stays_markdown() {
+        let text = "---\ntitle: x\n";
+        assert_eq!(analyze(text).1.rules, [0]);
+        assert_eq!(stats(text).words, 2);
+    }
+
+    #[test]
+    fn front_matter_after_a_byte_order_mark() {
+        let text = format!("\u{feff}{FRONT}");
+        assert_eq!(front_matter(&text), Some(0..36));
+        let titles: Vec<_> = outline(&text).into_iter().map(|i| i.title).collect();
+        assert_eq!(titles, ["Real heading"]);
+        assert_eq!(stats(&text).words, 4);
+        let (spans, structure) = analyze(&text);
+        let fence = style_at(&spans, 3);
+        assert!(fence.syntax && fence.code_block);
+        assert!(style_at(&spans, 7).meta);
+        assert_eq!(structure.blocks[0], 0..36);
+        assert!(structure.rules.is_empty());
+    }
+
+    #[test]
+    fn multi_line_setext_title_keeps_the_line_break_as_a_space() {
+        for text in ["Foo\nbar\n===\n", "Foo  \nbar\n===\n", "Foo\\\nbar\n===\n"] {
+            assert_eq!(outline(text)[0].title, "Foo bar", "{text:?}");
+        }
     }
 
     #[test]

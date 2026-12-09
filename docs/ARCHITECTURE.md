@@ -59,7 +59,8 @@ explicitly ends the current step.
 
 1. **Prepaint (layout).**
    - Re-highlight if the document version changed. `markdown::analyze` runs
-     pulldown-cmark over the text once, flattens nested elements into
+     pulldown-cmark once over the text after any leading YAML front
+     matter, which it draws as one quiet block, flattens nested elements into
      contiguous, non-overlapping styled spans, and records the block
      structure the Formatted view needs (top-level block ranges, rules,
      collapsible fences, tables, decoded entities) and the headings the
@@ -158,7 +159,9 @@ The word count of documents of 256 KB or more also runs on the background
 executor. Counting words costs about as much as the parse, so for those the
 workspace counts a rope snapshot right away when the file opens, then each
 time typing pauses for 150 ms. At most one count runs at a time, and the
-status bar shows a result whenever it is newer than the one on screen.
+status bar shows a result whenever it is newer than the one on screen. Every
+word count leaves out leading front matter, as the outline does. Find searches
+the whole text, front matter included.
 
 Everything else runs on the main thread, including the one parse per edit.
 The parse is a pure function of the text, so it can move to the background

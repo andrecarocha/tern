@@ -1268,6 +1268,56 @@ mod tests {
     }
 
     #[gpui::test]
+    fn front_matter_stays_out_of_the_outline_and_word_count_but_not_find(cx: &mut TestAppContext) {
+        let original = "---\ntitle: Tern # draft\ntags: [one, two]\n---\n# Tern\n\ntern note";
+        let (handle, mut cx) = window_on(original, cx);
+        let cx = &mut cx;
+        cx.simulate_keystrokes("cmd-f");
+        cx.simulate_input("tern");
+        assert_eq!(seen(handle, cx), (11..15, label("1 of 3"), true));
+        handle
+            .update(cx, |workspace, window, cx| {
+                window.focus(&workspace.editor().focus_handle(cx))
+            })
+            .unwrap();
+        cx.simulate_keystrokes("cmd-down");
+        let opened = chrome(handle, cx);
+        assert_eq!(opened.outline, [(1, "Tern".to_string(), 45)]);
+        assert_eq!(opened.words, Some(3));
+
+        cx.simulate_keystrokes("enter");
+        cx.simulate_input("## Tern");
+        assert_eq!(
+            chrome(handle, cx),
+            Chrome {
+                matches: 4,
+                outline: vec![(1, "Tern".to_string(), 45), (2, "Tern".to_string(), 63)],
+                words: Some(4),
+                parses: opened.parses + 8,
+            },
+            "one parse for each of the 8 edits"
+        );
+        cx.simulate_keystrokes("cmd-g");
+        assert_eq!(seen(handle, cx), (11..15, label("1 of 4"), true));
+    }
+
+    #[gpui::test]
+    fn a_large_document_counts_words_after_its_front_matter(cx: &mut TestAppContext) {
+        let body = large_document().text();
+        let front = "---\ntitle: Large draft\nwords: [one, two, three]\n---\n";
+        let opened = markdown::stats(&body).words;
+        let (handle, mut cx) = window_on(&format!("{front}{body}"), cx);
+        let cx = &mut cx;
+        assert_eq!(chrome(handle, cx).words, Some(opened));
+
+        cx.simulate_keystrokes("cmd-down");
+        cx.simulate_input(" more");
+        assert_eq!(chrome(handle, cx).words, Some(opened), "still typing");
+        cx.executor().advance_clock(COUNT_PAUSE);
+        assert_eq!(chrome(handle, cx).words, Some(opened + 1));
+    }
+
+    #[gpui::test]
     fn a_large_document_keeps_find_and_its_paused_word_count_right_through_undo_and_redo(
         cx: &mut TestAppContext,
     ) {

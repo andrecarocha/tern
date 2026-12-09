@@ -1432,6 +1432,8 @@ impl Editor {
             theme.heading
         } else if style.link {
             theme.link
+        } else if style.meta {
+            theme.meta
         } else if mono {
             theme.code_text
         } else if style.quote {
@@ -2094,6 +2096,76 @@ mod tests {
             .read_with(cx, |editor, _| {
                 let quads = editor.selection_quads(editor.layout.as_ref().unwrap());
                 assert_eq!(only_row(&quads, editor), 1);
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn find_matches_inside_front_matter_and_highlights_its_glyphs(cx: &mut TestAppContext) {
+        let text = "---\ntitle: Hello\n---\n\n# Hello\n\nHello there.\n";
+        let editor = editor_on(text, cx);
+        editor
+            .update(cx, |editor, window, cx| {
+                editor.set_view_mode(ViewMode::Formatted, cx);
+                editor.find("hello", Some(FindStep::FromSelection), window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let first_quad = |editor: &Editor| {
+            let quads = editor.match_quads(editor.layout.as_ref().unwrap());
+            assert_eq!(quads.len(), 3, "one highlight per match");
+            quads[0].bounds
+        };
+        let selected = editor
+            .read_with(cx, |editor, _| {
+                assert_eq!(editor.find_label().as_deref(), Some("1 of 3"));
+                assert_eq!(editor.document.selection().range(), 11..16);
+                first_quad(editor)
+            })
+            .unwrap();
+
+        // With the caret below it, the front matter's fences collapse and its
+        // body still shows as written, so the highlight keeps its columns.
+        editor
+            .update(cx, |editor, _, cx| {
+                editor.document.set_selection(Selection {
+                    anchor: text.len(),
+                    head: text.len(),
+                });
+                cx.notify();
+            })
+            .unwrap();
+        cx.run_until_parked();
+        editor
+            .read_with(cx, |editor, _| {
+                assert_eq!(editor.find_label().as_deref(), Some("3 matches"));
+                let quad = first_quad(editor);
+                assert!(quad.top() < selected.top(), "the opening fence collapsed");
+                assert_eq!(
+                    (quad.left(), quad.right()),
+                    (selected.left(), selected.right())
+                );
+            })
+            .unwrap();
+
+        // The selection over the same bytes, drawn once find ends.
+        editor
+            .update(cx, |editor, _, cx| {
+                editor.document.set_selection(Selection {
+                    anchor: 11,
+                    head: 16,
+                });
+                editor.end_find(cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        editor
+            .read_with(cx, |editor, _| {
+                let selection = editor.selection_quads(editor.layout.as_ref().unwrap());
+                assert_eq!(selection.len(), 1);
+                let bounds = selection[0].bounds;
+                assert_eq!(bounds.left(), selected.left() + px(1.));
+                assert_eq!(bounds.right(), selected.right() - px(1.));
             })
             .unwrap();
     }
