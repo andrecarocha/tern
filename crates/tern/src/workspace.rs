@@ -1275,6 +1275,139 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn cancelling_the_save_panel_keeps_the_snapshot(cx: &mut TestAppContext) {
+        let dir = recovery_folder("ws-panel-cancel");
+        std::fs::create_dir_all(&dir).unwrap();
+        let recovery = dir.join("recovery");
+        let store = RecoveryStore::new(&recovery);
+        let handle = autosaving(Document::new(), &store, cx);
+        type_text(handle, "named", cx);
+        advance(2., cx);
+        assert_eq!(snapshots(&recovery), ["named"]);
+
+        for save_as in [true, false] {
+            let saved = handle
+                .update(cx, |workspace, window, cx| {
+                    workspace.save_document(save_as, window, cx)
+                })
+                .unwrap();
+            cx.run_until_parked();
+            cx.simulate_new_path_selection(|_| None);
+            assert!(!saved.await, "save_as: {save_as}");
+            assert!(is_dirty(handle, cx));
+            assert_eq!(snapshots(&recovery), ["named"], "save_as: {save_as}");
+        }
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[gpui::test]
+    async fn a_failed_save_as_keeps_the_snapshot(cx: &mut TestAppContext) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = recovery_folder("ws-save-as-fails");
+        let locked = dir.join("locked");
+        std::fs::create_dir_all(&locked).unwrap();
+        let recovery = dir.join("recovery");
+        let store = RecoveryStore::new(&recovery);
+        let handle = autosaving(Document::new(), &store, cx);
+        type_text(handle, "named", cx);
+        advance(2., cx);
+        assert_eq!(snapshots(&recovery), ["named"]);
+
+        let permissions = |mode| std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(&locked, permissions(0o555)).unwrap();
+        let saved = handle
+            .update(cx, |workspace, window, cx| {
+                workspace.save_document(true, window, cx)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let path = locked.join("named.md");
+        cx.simulate_new_path_selection(|_| Some(path.clone()));
+        cx.run_until_parked();
+        std::fs::set_permissions(&locked, permissions(0o755)).unwrap();
+        let (message, _) = cx.pending_prompt().expect("a save-failed alert");
+        assert_eq!(message, "The document could not be saved.");
+        cx.simulate_prompt_answer("OK");
+        assert!(!saved.await);
+        assert!(!path.exists());
+        assert_eq!(snapshots(&recovery), ["named"]);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[gpui::test]
+    async fn a_failed_overwrite_keeps_the_snapshot(cx: &mut TestAppContext) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = recovery_folder("ws-overwrite-fails");
+        let docs = dir.join("docs");
+        std::fs::create_dir_all(&docs).unwrap();
+        let path = docs.join("note.md");
+        std::fs::write(&path, "original\n").unwrap();
+        let recovery = dir.join("recovery");
+        let store = RecoveryStore::new(&recovery);
+        let handle = autosaving(Document::open(&path).unwrap(), &store, cx);
+        type_text(handle, "mine ", cx);
+        advance(2., cx);
+        assert_eq!(snapshots(&recovery), ["mine original\n"]);
+        std::fs::write(&path, "from another app\n").unwrap();
+
+        let permissions = |mode| std::fs::Permissions::from_mode(mode);
+        let saved = save(handle, cx);
+        std::fs::set_permissions(&docs, permissions(0o555)).unwrap();
+        cx.simulate_prompt_answer("Overwrite");
+        cx.run_until_parked();
+        std::fs::set_permissions(&docs, permissions(0o755)).unwrap();
+        let (message, _) = cx.pending_prompt().expect("a save-failed alert");
+        assert_eq!(message, "The document could not be saved.");
+        cx.simulate_prompt_answer("OK");
+        assert!(!saved.await);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "from another app\n"
+        );
+        assert_eq!(snapshots(&recovery), ["mine original\n"]);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[gpui::test]
+    fn closing_then_cancelling_the_overwrite_keeps_the_window_the_file_and_the_snapshot(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = recovery_folder("ws-close-overwrite");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("note.md");
+        std::fs::write(&path, "original\n").unwrap();
+        let recovery = dir.join("recovery");
+        let store = RecoveryStore::new(&recovery);
+        let handle = autosaving(Document::open(&path).unwrap(), &store, cx);
+        type_text(handle, "mine ", cx);
+        advance(2., cx);
+        assert_eq!(snapshots(&recovery), ["mine original\n"]);
+        std::fs::write(&path, "from another app\n").unwrap();
+
+        handle
+            .update(cx, |workspace, window, cx| workspace.close(window, cx))
+            .unwrap();
+        cx.run_until_parked();
+        cx.simulate_prompt_answer("Save");
+        cx.run_until_parked();
+        let (message, _) = cx.pending_prompt().expect("asks before overwriting");
+        assert_eq!(
+            message,
+            "“note.md” has been changed by another application."
+        );
+        cx.simulate_prompt_answer("Cancel");
+        cx.run_until_parked();
+        assert_eq!(cx.windows().len(), 1, "the window stays open");
+        assert!(is_dirty(handle, cx));
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "from another app\n"
+        );
+        assert_eq!(snapshots(&recovery), ["mine original\n"]);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[gpui::test]
     fn closing_with_dont_save_removes_the_snapshot_and_the_pending_timer_writes_nothing(
         cx: &mut TestAppContext,
     ) {
