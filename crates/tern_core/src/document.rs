@@ -9,7 +9,7 @@ use std::io::{self, Write as _};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::Buffer;
 use crate::history::{Edit, EditKind, History};
@@ -46,7 +46,7 @@ impl Selection {
 /// The file as this document last read or wrote it. A different stamp at
 /// save time means another app wrote the file in between.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct DiskStamp {
+pub(crate) struct DiskStamp {
     len: u64,
     modified: Option<SystemTime>,
     #[cfg(unix)]
@@ -69,8 +69,46 @@ impl DiskStamp {
         }
     }
 
-    fn read(path: &Path) -> io::Result<Self> {
+    pub(crate) fn read(path: &Path) -> io::Result<Self> {
         fs::metadata(path).map(|meta| Self::of(&meta))
+    }
+
+    /// Whether `now` is still the file this stamp describes after Tern
+    /// restarted, perhaps with the machine. The device number is left out
+    /// because it can change when volumes mount in another order.
+    pub(crate) fn unchanged_since_restart(&self, now: &Self) -> bool {
+        Self {
+            #[cfg(unix)]
+            dev: now.dev,
+            ..*self
+        } == *now
+    }
+
+    /// "<mtime_ns>:<len>:<dev>:<ino>", or `None` when the modification time
+    /// can't be stored exactly.
+    pub(crate) fn encode(&self) -> Option<String> {
+        let modified = self.modified?.duration_since(UNIX_EPOCH).ok()?.as_nanos();
+        #[cfg(unix)]
+        return Some(format!("{modified}:{}:{}:{}", self.len, self.dev, self.ino));
+        #[cfg(not(unix))]
+        Some(format!("{modified}:{}", self.len))
+    }
+
+    pub(crate) fn decode(field: &str) -> Option<Self> {
+        let mut parts = field.split(':');
+        let modified: u128 = parts.next()?.parse().ok()?;
+        let secs = u64::try_from(modified / 1_000_000_000).ok()?;
+        let modified =
+            UNIX_EPOCH.checked_add(Duration::new(secs, (modified % 1_000_000_000) as u32))?;
+        let stamp = Self {
+            len: parts.next()?.parse().ok()?,
+            modified: Some(modified),
+            #[cfg(unix)]
+            dev: parts.next()?.parse().ok()?,
+            #[cfg(unix)]
+            ino: parts.next()?.parse().ok()?,
+        };
+        parts.next().is_none().then_some(stamp)
     }
 }
 
@@ -130,15 +168,18 @@ impl Document {
 
     /// Unsaved text found in a recovery snapshot, bound to `path` (or an
     /// unbound copy of `recovered_from`) but not read from it: dirty until
-    /// saved, and the file is untouched until then.
+    /// saved, and the file is untouched until then. `disk` is the base a save
+    /// checks the file against, as if this document had opened it.
     pub(crate) fn recovered(
         path: Option<PathBuf>,
         recovered_from: Option<PathBuf>,
+        disk: Option<DiskStamp>,
         text: &str,
     ) -> Self {
         Self {
             path,
             recovered_from,
+            disk,
             version: 1,
             ..Self::from_text(text)
         }
@@ -206,6 +247,11 @@ impl Document {
 
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
+    }
+
+    /// The file as this document last read or wrote it.
+    pub(crate) fn disk(&self) -> Option<DiskStamp> {
+        self.disk
     }
 
     pub fn recovered_from(&self) -> Option<&Path> {

@@ -1083,6 +1083,69 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn an_outside_change_before_the_crash_is_never_saved_over_and_one_after_launch_asks(
+        cx: &mut TestAppContext,
+    ) {
+        let (dir, files) = scratch("restore-outside-change", &["a.md", "b.md"]);
+        std::fs::write(&files[0], "disk a").unwrap();
+        std::fs::write(&files[1], "disk b").unwrap();
+        let recovery = dir.join("recovery");
+        let mut a = Document::open(&files[0]).unwrap();
+        a.insert("typed a, ");
+        std::fs::write(&files[0], "edited elsewhere before the crash").unwrap();
+        let draft = RecoveryStore::new(&recovery).slot().capture(&a).unwrap();
+        assert!(draft.write().unwrap());
+        leave_snapshot(&recovery, Some(&files[1]), "typed b, ");
+
+        cx.update(|cx| launch(Some(recovery.clone()), Vec::new(), cx));
+        cx.run_until_parked();
+        cx.simulate_prompt_answer("OK");
+        assert_eq!(
+            shown(cx),
+            [
+                (None, "typed a, disk a".to_owned(), true),
+                (Some(files[1].clone()), "typed b, disk b".to_owned(), true),
+            ]
+        );
+
+        std::fs::write(&files[1], "edited elsewhere after launch").unwrap();
+        let b = cx.update(|cx| window_for_path(&files[1], cx)).unwrap();
+        let close = |cx: &mut TestAppContext| {
+            let outcome = b
+                .update(cx, |workspace, window, cx| {
+                    workspace.confirm_close(window, cx)
+                })
+                .unwrap();
+            cx.run_until_parked();
+            answer("b.md", "Save", cx);
+            outcome
+        };
+        let changed = "“b.md” has been changed by another application.";
+        let outcome = close(cx);
+        answer(changed, "Cancel", cx);
+        assert_eq!(outcome.await, CloseOutcome::Cancel);
+        assert_eq!(
+            std::fs::read_to_string(&files[1]).unwrap(),
+            "edited elsewhere after launch"
+        );
+        assert_eq!(snapshots(&recovery), ["typed a, disk a", "typed b, disk b"]);
+
+        let outcome = close(cx);
+        answer(changed, "Overwrite", cx);
+        assert_eq!(outcome.await, CloseOutcome::NothingToLose);
+        assert_eq!(
+            std::fs::read_to_string(&files[1]).unwrap(),
+            "typed b, disk b"
+        );
+        assert_eq!(snapshots(&recovery), ["typed a, disk a"]);
+        assert_eq!(
+            std::fs::read_to_string(&files[0]).unwrap(),
+            "edited elsewhere before the crash"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[gpui::test]
     async fn a_file_unsaved_in_two_crashed_terns_binds_only_the_newer_window(
         cx: &mut TestAppContext,
     ) {

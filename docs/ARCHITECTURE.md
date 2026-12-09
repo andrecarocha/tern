@@ -162,8 +162,16 @@ release) times find highlights on a 200 KB line.
   back text the user saved or discarded. At launch, `reopen` shows every
   snapshot in a dirty window before the launch paths open, so opening a
   recovered file activates its recovered window. One alert follows.
-  Each snapshot records the file's modification time and length. If the file
-  changed or disappeared after the snapshot, the window opens unbound as "name
+  Each snapshot of a file's window records the document's base: the stamp
+  the save check keeps from the last open or save (modification time,
+  length, device and inode), not the file as the snapshot finds it. A
+  change another app made before the crash therefore can't pass for the
+  document's own file. A file that is missing when the snapshot is written is
+  recorded as missing, since a save would write it again without asking. At
+  launch the window binds only if the file still matches that base, ignoring
+  the device number, which can change across a restart, or is still missing.
+  A bound window takes the file's current stamp as its base, so a later
+  outside change still prompts at ⌘S. Otherwise it opens unbound as "name
   (recovered)", and saving it asks for a new path. When several crashed Terns
   left snapshots of one file, only the newest snapshot whose file is unchanged
   binds to it, and the others open as copies too. It is picked among the

@@ -1221,6 +1221,35 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn a_cancelled_overwrite_keeps_the_snapshot_and_overwrite_removes_it(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = recovery_folder("ws-overwrite");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("note.md");
+        std::fs::write(&path, "original\n").unwrap();
+        let recovery = dir.join("recovery");
+        let store = RecoveryStore::new(&recovery);
+        let handle = autosaving(Document::open(&path).unwrap(), &store, cx);
+        type_text(handle, "mine ", cx);
+        advance(2., cx);
+        assert_eq!(snapshots(&recovery), ["mine original\n"]);
+        std::fs::write(&path, "from another app\n").unwrap();
+
+        let saved = save(handle, cx);
+        cx.simulate_prompt_answer("Cancel");
+        assert!(!saved.await);
+        assert_eq!(snapshots(&recovery), ["mine original\n"]);
+
+        let saved = save(handle, cx);
+        cx.simulate_prompt_answer("Overwrite");
+        assert!(saved.await);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "mine original\n");
+        assert!(snapshots(&recovery).is_empty());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[gpui::test]
     async fn save_as_removes_the_snapshot(cx: &mut TestAppContext) {
         let dir = recovery_folder("ws-save-as");
         std::fs::create_dir_all(&dir).unwrap();

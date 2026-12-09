@@ -22,6 +22,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use ropey::Rope;
 
 use crate::Document;
+use crate::document::DiskStamp;
 
 const MAGIC: &[u8] = b"tern-recovery 1\n";
 const SUFFIX: &str = ".tern-recovery";
@@ -201,27 +202,34 @@ impl RecoveryStore {
         // binds to it, here or in the Tern that took it. One left on disk
         // can't be reopened now, so it takes no file.
         let mut bound = HashSet::new();
-        let copies: Vec<Option<CopyReason>> = contenders
+        let restores: Vec<Restore> = contenders
             .iter()
             .rev()
             .map(|(_, snapshot)| {
-                let path = snapshot.path.as_deref()?;
-                if snapshot.stamp.is_none() {
-                    return Some(CopyReason::WasCopy);
+                let Some(path) = snapshot.path.as_deref() else {
+                    return Ok(None);
+                };
+                if snapshot.binding.is_none() {
+                    return Err(CopyReason::WasCopy);
                 }
                 match snapshot.unchanged_file(FileKey::of) {
-                    Some(file) => (!bound.insert(file)).then_some(CopyReason::NewerSnapshot),
-                    None if bound.contains(&FileKey::of(path)) => Some(CopyReason::NewerSnapshot),
-                    None => Some(CopyReason::FileChanged),
+                    Some((file, base)) if !bound.contains(&file) => {
+                        bound.insert(file);
+                        Ok(base)
+                    }
+                    Some(_) => Err(CopyReason::NewerSnapshot),
+                    None if bound.contains(&FileKey::of(path)) => Err(CopyReason::NewerSnapshot),
+                    None => Err(CopyReason::FileChanged),
                 }
             })
             .collect();
         let recovered = contenders
             .into_iter()
-            .zip(copies.into_iter().rev())
-            .filter_map(|((taken, snapshot), copy)| {
+            .zip(restores.into_iter().rev())
+            .filter_map(|((taken, snapshot), restore)| {
                 let (id, generation) = taken?;
-                let document = snapshot.into_document(copy.is_none());
+                let copy = restore.err();
+                let document = snapshot.into_document(restore);
                 let body = Body::of(&document);
                 let state = SlotState {
                     floor: body.version,
@@ -868,6 +876,8 @@ struct Body {
     path: Option<PathBuf>,
     /// Whether saving writes `path`.
     bound: bool,
+    /// The file as the document last read or wrote it.
+    base: Option<DiskStamp>,
     text: Rope,
 }
 
@@ -880,6 +890,7 @@ impl Body {
                 .or(document.recovered_from())
                 .map(Path::to_path_buf),
             bound: document.path().is_some(),
+            base: document.disk(),
             text: document.buffer().rope().clone(),
         }
     }
@@ -892,9 +903,10 @@ impl Body {
             .and_then(|path| std::path::absolute(path).ok())
             .filter(|path| path.to_str().is_some());
         let binding = match &path {
-            Some(path) if self.bound => Stamp::of(path).map_or_else(|_| "-".into(), Stamp::encode),
-            _ => "-".to_owned(),
+            Some(path) if self.bound => Binding::of(path, self.base).and_then(Binding::encode),
+            _ => None,
         };
+        let binding = binding.as_deref().unwrap_or("-");
         let path = path.as_deref().and_then(Path::to_str).unwrap_or_default();
         let mut file = io::BufWriter::new(private_file().write(true).create_new(true).open(temp)?);
         file.write_all(MAGIC)?;
@@ -907,48 +919,58 @@ impl Body {
     }
 }
 
-/// What a document's file looked like when a snapshot was taken. Recovery
-/// binds the document to its file again only if the file still matches.
+/// How a snapshot binds its document to the file again at launch. It comes
+/// from the document's base, the stamp it took when it last opened or saved
+/// the file, never from the file as the snapshot found it: a change another
+/// app made before the crash would then pass for the document's own file, and
+/// the first save after recovery would overwrite it without asking.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Stamp {
-    Missing,
-    Present { modified_ns: u128, len: u64 },
+enum Binding {
+    /// Bind if the file is still the one the document last read or wrote.
+    File(DiskStamp),
+    /// The file was gone when the snapshot was taken. Bind if it still is,
+    /// since a save then writes it again, as it would have before the crash.
+    /// The base goes with it, so a file that appears later is a change.
+    Missing(Option<DiskStamp>),
 }
 
-impl Stamp {
-    fn of(path: &Path) -> io::Result<Self> {
-        let meta = match fs::metadata(path) {
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Self::Missing),
-            meta => meta?,
-        };
-        let since = meta
-            .modified()?
-            .duration_since(UNIX_EPOCH)
-            .map_err(io::Error::other)?;
-        Ok(Self::Present {
-            modified_ns: since.as_nanos(),
-            len: meta.len(),
-        })
+impl Binding {
+    /// `None` when the file can't be checked or the document has no base:
+    /// the snapshot then never binds. Only the file's existence is read here.
+    /// A file that is gone holds nothing a save could overwrite, which is why
+    /// a save before the crash would have written it without asking too.
+    fn of(path: &Path, base: Option<DiskStamp>) -> Option<Self> {
+        match fs::metadata(path) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Some(Self::Missing(base)),
+            Err(_) => None,
+            Ok(_) => base.map(Self::File),
+        }
     }
 
-    fn encode(self) -> String {
+    fn encode(self) -> Option<String> {
         match self {
-            Self::Missing => "missing".to_owned(),
-            Self::Present { modified_ns, len } => format!("{modified_ns}:{len}"),
+            Self::File(base) => base.encode(),
+            Self::Missing(base) => Some(match base.and_then(|base| base.encode()) {
+                Some(base) => format!("missing:{base}"),
+                None => "missing".to_owned(),
+            }),
         }
     }
 
     fn decode(field: &str) -> Option<Self> {
-        if field == "missing" {
-            return Some(Self::Missing);
+        match field.strip_prefix("missing") {
+            Some("") => Some(Self::Missing(None)),
+            Some(base) => Some(Self::Missing(Some(DiskStamp::decode(
+                base.strip_prefix(':')?,
+            )?))),
+            None => DiskStamp::decode(field).map(Self::File),
         }
-        let (modified_ns, len) = field.split_once(':')?;
-        Some(Self::Present {
-            modified_ns: modified_ns.parse().ok()?,
-            len: len.parse().ok()?,
-        })
     }
 }
+
+/// `Ok` binds the recovered document to its file, with the base a save
+/// checks the file against; `Err` restores it as an unbound copy.
+type Restore = Result<Option<DiskStamp>, CopyReason>;
 
 /// A snapshot found at launch: a dirty document and the slot that owns its file.
 pub struct Recovered {
@@ -974,39 +996,48 @@ pub enum CopyReason {
 struct Snapshot {
     path: Option<PathBuf>,
     /// `None`: never bind to `path` (Untitled, a recovered copy, or a file
-    /// that couldn't be stamped).
-    stamp: Option<Stamp>,
+    /// that couldn't be checked or had no base).
+    binding: Option<Binding>,
     text: String,
 }
 
 impl Snapshot {
-    /// The file's key, if this snapshot was bound to it and it still looks
-    /// as it did when the snapshot was taken.
+    /// The file's key and the recovered document's base, if this snapshot
+    /// may bind to the file and the file is still as its binding says.
     /// `key_of` is `FileKey::of`, or in a test one that changes the file first.
-    fn unchanged_file(&self, key_of: impl FnOnce(&Path) -> FileKey) -> Option<FileKey> {
+    fn unchanged_file(
+        &self,
+        key_of: impl FnOnce(&Path) -> FileKey,
+    ) -> Option<(FileKey, Option<DiskStamp>)> {
         let path = self.path.as_deref()?;
-        let stamp = self.stamp?;
-        if Stamp::of(path).ok() != Some(stamp) {
-            return None;
-        }
+        let now = match DiskStamp::read(path) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+            Err(_) => return None,
+            Ok(now) => Some(now),
+        };
+        let base = match (self.binding?, now) {
+            (Binding::File(base), Some(now)) if base.unchanged_since_restart(&now) => Some(now),
+            (Binding::Missing(base), None) => base,
+            _ => return None,
+        };
         // A found file and a missing one get different keys. A file created
-        // or deleted since the stamp would let another snapshot bind it too.
+        // or deleted since the check would let another snapshot bind it too.
         let key = key_of(path);
-        (key.is_found() == (stamp != Stamp::Missing)).then_some(key)
+        (key.is_found() == now.is_some()).then_some((key, base))
     }
 
-    fn into_document(self, bind: bool) -> Document {
-        if bind {
-            Document::recovered(self.path, None, &self.text)
-        } else {
-            Document::recovered(None, self.path, &self.text)
+    fn into_document(self, restore: Restore) -> Document {
+        match restore {
+            Ok(base) => Document::recovered(self.path, None, base, &self.text),
+            Err(_) => Document::recovered(None, self.path, None, &self.text),
         }
     }
 }
 
 /// `MAGIC`, then "<path_len> <text_len> <binding>\n", then the path (empty for
 /// Untitled) and the text. The lengths are decimal byte counts, and the
-/// binding is `-` (never bind), `missing`, or "<mtime_ns>:<len>". Length
+/// binding is `-` (never bind), the document's base stamp, or `missing`
+/// optionally followed by ":<base stamp>". A stamp is "<mtime_ns>:<len>:<dev>:<ino>". Length
 /// prefixes need no escaping, since macOS file names can hold newlines, and
 /// the exact total length rejects a torn or padded file.
 fn decode(bytes: &[u8]) -> Option<Snapshot> {
@@ -1015,9 +1046,9 @@ fn decode(bytes: &[u8]) -> Option<Snapshot> {
     let mut header = std::str::from_utf8(&rest[..newline]).ok()?.split(' ');
     let path_len: usize = header.next()?.parse().ok()?;
     let text_len: usize = header.next()?.parse().ok()?;
-    let stamp = match header.next()? {
+    let binding = match header.next()? {
         "-" => None,
-        binding => Some(Stamp::decode(binding)?),
+        binding => Some(Binding::decode(binding)?),
     };
     if header.next().is_some() {
         return None;
@@ -1034,7 +1065,7 @@ fn decode(bytes: &[u8]) -> Option<Snapshot> {
     };
     Some(Snapshot {
         path,
-        stamp,
+        binding,
         text: std::str::from_utf8(text).ok()?.to_owned(),
     })
 }
@@ -1061,6 +1092,7 @@ pub fn snapshot_texts(dir: &Path) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    use crate::SaveError;
     use std::sync::Barrier;
 
     use super::*;
@@ -1407,7 +1439,8 @@ mod tests {
     #[test]
     fn a_relative_document_path_is_stored_absolute() {
         let dir = folder("relative");
-        let document = Document::recovered(Some(PathBuf::from("notes/today.md")), None, "text");
+        let document =
+            Document::recovered(Some(PathBuf::from("notes/today.md")), None, None, "text");
         let store = RecoveryStore::new(&dir);
         assert!(store.slot().capture(&document).unwrap().write().unwrap());
         drop(store);
@@ -1518,6 +1551,250 @@ mod tests {
         fs::remove_dir_all(dir).ok();
     }
 
+    /// Snapshot each document, let that Tern die, and return what the next
+    /// launch reopens, in the documents' order.
+    fn crash_and_relaunch(documents: &[&Document], recovery: &Path) -> Vec<Recovered> {
+        let store = RecoveryStore::new(recovery);
+        for document in documents {
+            assert!(store.slot().capture(document).unwrap().write().unwrap());
+        }
+        drop(store);
+        let recovered = RecoveryStore::new(recovery).recover().unwrap().recovered;
+        assert_eq!(recovered.len(), documents.len());
+        recovered
+    }
+
+    fn open_edited(file: &Path) -> Document {
+        let mut document = Document::open(file).unwrap();
+        document.insert("unsaved ");
+        document
+    }
+
+    #[test]
+    fn an_outside_change_before_the_last_snapshot_is_never_overwritten_after_recovery() {
+        let dir = folder("changed-before-snapshot");
+        let docs = dir.join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        let [after_open, after_save] = ["after-open.md", "after-save.md"].map(|n| docs.join(n));
+        for file in [&after_open, &after_save] {
+            fs::write(file, "on disk").unwrap();
+        }
+        let opened = open_edited(&after_open);
+        let mut saved = open_edited(&after_save);
+        saved.save().unwrap();
+        saved.insert("more ");
+        let outside = "edited in another app before the crash";
+        for file in [&after_open, &after_save] {
+            fs::write(file, outside).unwrap();
+        }
+
+        let recovered = crash_and_relaunch(&[&opened, &saved], &dir.join("recovery"));
+        for Recovered {
+            mut document, copy, ..
+        } in recovered
+        {
+            let title = document.title();
+            assert!(title.ends_with(".md (recovered)"), "{title}");
+            assert_eq!(copy, Some(CopyReason::FileChanged), "{title}");
+            assert!(document.save().is_err(), "{title}: ⌘S has no file to write");
+        }
+        for file in [&after_open, &after_save] {
+            assert_eq!(fs::read_to_string(file).unwrap(), outside);
+        }
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn an_outside_change_after_the_crash_opens_a_recovered_copy() {
+        let dir = folder("changed-after-crash");
+        let file = dir.join("note.md");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&file, "on disk").unwrap();
+        let mut document = open_edited(&file);
+        document.save().unwrap();
+        document.insert("more ");
+        let store = RecoveryStore::new(dir.join("recovery"));
+        assert!(store.slot().capture(&document).unwrap().write().unwrap());
+        drop(store);
+
+        fs::write(&file, "edited in another app after the crash").unwrap();
+        let [found] = <[Recovered; 1]>::try_from(
+            RecoveryStore::new(dir.join("recovery"))
+                .recover()
+                .unwrap()
+                .recovered,
+        )
+        .ok()
+        .unwrap();
+        assert_eq!(found.document.title(), "note.md (recovered)");
+        assert_eq!(found.document.path(), None);
+        assert_eq!(found.copy, Some(CopyReason::FileChanged));
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            "edited in another app after the crash"
+        );
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn an_unchanged_file_binds_and_saves_without_asking() {
+        let dir = folder("unchanged-binds");
+        let docs = dir.join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        let [opened, saved] = ["opened.md", "saved.md"].map(|n| docs.join(n));
+        for file in [&opened, &saved] {
+            fs::write(file, "on disk").unwrap();
+        }
+        let first = open_edited(&opened);
+        let mut second = open_edited(&saved);
+        second.save().unwrap();
+        second.insert("more ");
+
+        let recovered = crash_and_relaunch(&[&first, &second], &dir.join("recovery"));
+        for Recovered {
+            mut document, copy, ..
+        } in recovered
+        {
+            let file = document.path().unwrap().to_path_buf();
+            assert_eq!(copy, None);
+            assert_eq!(
+                document.title(),
+                file.file_name().unwrap().to_str().unwrap()
+            );
+            document.save().unwrap();
+            assert_eq!(fs::read_to_string(&file).unwrap(), document.text());
+        }
+        assert_eq!(fs::read_to_string(&opened).unwrap(), "unsaved on disk");
+        assert_eq!(fs::read_to_string(&saved).unwrap(), "unsaved more on disk");
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_recovered_window_asks_before_overwriting_an_outside_change_made_after_launch() {
+        let dir = folder("changed-after-launch");
+        let file = dir.join("note.md");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&file, "on disk").unwrap();
+        let [
+            Recovered {
+                mut document, copy, ..
+            },
+        ] = <[Recovered; 1]>::try_from(crash_and_relaunch(
+            &[&open_edited(&file)],
+            &dir.join("recovery"),
+        ))
+        .ok()
+        .unwrap();
+        assert_eq!(copy, None);
+
+        fs::write(&file, "edited in another app after launch").unwrap();
+        assert!(matches!(document.save(), Err(SaveError::ChangedOnDisk)));
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            "edited in another app after launch"
+        );
+        document.save_force().unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "unsaved on disk");
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_file_deleted_before_the_snapshot_binds_and_a_file_that_appears_later_is_a_change() {
+        let dir = folder("deleted-before-snapshot");
+        let docs = dir.join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        let [kept_gone, reappears] = ["gone.md", "back.md"].map(|n| docs.join(n));
+        let mut documents = Vec::new();
+        for file in [&kept_gone, &reappears] {
+            fs::write(file, "on disk").unwrap();
+            documents.push(open_edited(file));
+            fs::remove_file(file).unwrap();
+        }
+
+        let recovered =
+            crash_and_relaunch(&documents.iter().collect::<Vec<_>>(), &dir.join("recovery"));
+        let mut recovered: Vec<Document> = recovered
+            .into_iter()
+            .map(|Recovered { document, copy, .. }| {
+                assert_eq!(copy, None);
+                document
+            })
+            .collect();
+        recovered.sort_by_key(Document::title);
+        let [back, gone] = <[Document; 2]>::try_from(recovered).ok().unwrap();
+        assert_eq!(back.path(), Some(reappears.as_path()));
+        assert_eq!(gone.path(), Some(kept_gone.as_path()));
+
+        let mut gone = gone;
+        gone.save().unwrap();
+        assert_eq!(fs::read_to_string(&kept_gone).unwrap(), "unsaved on disk");
+        let mut back = back;
+        fs::write(&reappears, "made by another app after launch").unwrap();
+        assert!(matches!(back.save(), Err(SaveError::ChangedOnDisk)));
+        assert_eq!(
+            fs::read_to_string(&reappears).unwrap(),
+            "made by another app after launch"
+        );
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_snapshot_still_binds_after_a_restart_renumbers_the_volume() {
+        let dir = folder("renumbered-volume");
+        let file = dir.join("note.md");
+        let recovery = dir.join("recovery");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&file, "on disk").unwrap();
+        let store = RecoveryStore::new(&recovery);
+        assert!(
+            store
+                .slot()
+                .capture(&open_edited(&file))
+                .unwrap()
+                .write()
+                .unwrap()
+        );
+        drop(store);
+
+        let [snapshot] = <[PathBuf; 1]>::try_from(
+            names(&recovery)
+                .into_iter()
+                .map(|name| recovery.join(name))
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let bytes = fs::read(&snapshot).unwrap();
+        let header_end = MAGIC.len()
+            + bytes[MAGIC.len()..]
+                .iter()
+                .position(|&b| b == b'\n')
+                .unwrap();
+        let header = std::str::from_utf8(&bytes[MAGIC.len()..header_end]).unwrap();
+        let (lengths, binding) = header.rsplit_once(' ').unwrap();
+        let mut fields: Vec<u64> = binding.split(':').map(|f| f.parse().unwrap()).collect();
+        fields[2] += 1;
+        let binding = fields
+            .iter()
+            .map(u64::to_string)
+            .collect::<Vec<_>>()
+            .join(":");
+        let mut renumbered = bytes[..MAGIC.len()].to_vec();
+        renumbered.extend_from_slice(format!("{lengths} {binding}").as_bytes());
+        renumbered.extend_from_slice(&bytes[header_end..]);
+        fs::write(&snapshot, renumbered).unwrap();
+
+        assert_eq!(
+            reopened(&recovery),
+            [(
+                "note.md".to_owned(),
+                Some(file),
+                "unsaved on disk".to_owned()
+            )]
+        );
+        fs::remove_dir_all(dir).ok();
+    }
+
     #[test]
     fn a_recovered_copy_stays_a_copy_after_another_crash() {
         let dir = folder("copy-again");
@@ -1560,7 +1837,7 @@ mod tests {
         let recovery = dir.join("recovery");
         let mut bound = Document::open(&file).unwrap();
         bound.insert("bound ");
-        let copy = Document::recovered(None, Some(file.clone()), "copy");
+        let copy = Document::recovered(None, Some(file.clone()), None, "copy");
 
         // Two crashed Terns: the older had the file open, the newer held a
         // recovered copy of it.
@@ -1948,33 +2225,34 @@ mod tests {
         let dir = folder("changed-while-checked");
         fs::create_dir_all(&dir).unwrap();
         let file = dir.join("doc.md");
-        let snapshot = |stamp| Snapshot {
+        let snapshot = |binding| Snapshot {
             path: Some(file.clone()),
-            stamp: Some(stamp),
+            binding: Some(binding),
             text: String::new(),
         };
+        let key = |found: Option<(FileKey, Option<DiskStamp>)>| found.map(|(key, _)| key);
 
-        let missing = snapshot(Stamp::Missing);
+        let missing = snapshot(Binding::Missing(None));
         assert_eq!(
-            missing.unchanged_file(FileKey::of),
+            key(missing.unchanged_file(FileKey::of)),
             Some(FileKey::of(&file))
         );
         let created = missing.unchanged_file(|path| {
             fs::write(path, "").unwrap();
             FileKey::of(path)
         });
-        assert_eq!(created, None);
+        assert_eq!(key(created), None);
 
-        let present = snapshot(Stamp::of(&file).unwrap());
+        let present = snapshot(Binding::File(DiskStamp::read(&file).unwrap()));
         assert_eq!(
-            present.unchanged_file(FileKey::of),
+            key(present.unchanged_file(FileKey::of)),
             Some(FileKey::of(&file))
         );
         let deleted = present.unchanged_file(|path| {
             fs::remove_file(path).unwrap();
             FileKey::of(path)
         });
-        assert_eq!(deleted, None);
+        assert_eq!(key(deleted), None);
         fs::remove_dir_all(dir).ok();
     }
 
